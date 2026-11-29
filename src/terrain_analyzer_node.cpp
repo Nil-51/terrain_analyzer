@@ -495,7 +495,11 @@ class TerrainAnalyzerNode : public rclcpp::Node
         for (auto it = terrain_map_.begin(); it != terrain_map_.end(); )
         {
             const auto & cell = it->second;
-            const double distance = std::sqrt(cell.x * cell.x + cell.y * cell.y);
+
+            const double dx = cell.x - robot_x;
+            const double dy = cell.y - robot_y;
+
+            const double distance = std::sqrt(dx * dx + dy * dy);
 
             if (distance > map_radius_)
             {
@@ -554,21 +558,6 @@ class TerrainAnalyzerNode : public rclcpp::Node
             terrain_msg.traversability.push_back(cell.traversability);
         }
         terrain_pub_->publish(terrain_msg);
-        
-        for (auto it = terrain_map_.begin(); it != terrain_map_.end(); )
-        {
-            const auto & cell = it->second;
-            const double distance = std::sqrt(cell.x * cell.x + cell.y * cell.y);
-            
-            if (distance > map_radius_)
-            {
-                it = terrain_map_.erase(it);
-            }
-            else
-            {
-                ++it;
-            }
-        }
 
         visualization_msgs::msg::MarkerArray marker_array;
 

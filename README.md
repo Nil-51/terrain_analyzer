@@ -2,7 +2,7 @@
 
 基于**协方差矩阵、PCA 主成分分析与高斯统计**的地形分析 ROS 2 功能包。
 
-节点将输入点云按 XY 平面栅格化，对每个栅格内的点集做 PCA 平面拟合与几何特征提取，得到特征值、几何特征、法向量、坡度、高度统计、平面残差与异常点比例，并据此分类地形类型（平地 / 斜坡 / 起伏 / 杂乱 / 边缘），维护一张带时序融合的局部地形栅格地图，向外发布自定义分析消息与可视化 Marker，并提供基于可通过性的 `OccupancyGrid` 代价地图转换逻辑。
+节点先用 TF 把输入点云从雷达坐标系变换到 `target_frame`（默认 `odom`），再按 XY 平面栅格化，对每个栅格内的点集做 PCA 平面拟合与几何特征提取，得到特征值、几何特征、法向量、坡度、高度统计、平面残差与异常点比例，并据此分类地形类型（平地 / 斜坡 / 起伏 / 杂乱 / 边缘），维护一张以机器人为中心、带时序融合的局部地形栅格地图，向外发布自定义分析消息与可视化 Marker，并提供基于可通过性的 `OccupancyGrid` 代价地图转换逻辑。
 
 ---
 
@@ -14,12 +14,13 @@
 - **高度统计**：z 的均值与标准差。
 - **平面残差统计**：点到拟合平面的有符号距离的均值 / 标准差。
 - **高斯异常点比例**：残差超过 `mean + 3σ` 的点占比。
+- **TF 坐标变换**：逐帧查询 `target_frame ← 点云 frame_id`，把点云变换到统一坐标系后再栅格化，多帧观测可累积到同一张地图。
 - **栅格化地形建图**：按 `cell_size` 划分 XY 栅格，逐格分析。
 - **时序融合**：已存在栅格与新观测按指数滑动平均（α = 0.3）融合。
 - **地形分类**：依据坡度、面状性、散乱性、线状性判定地形类型。
 - **置信度**：由点数、面状性、异常点比例加权得到 `confidence`。
 - **可通过性**：由坡度、散乱性与置信度加权得到 `traversability`（坡度超阈值直接置零）。
-- **局部地图裁剪**：移除距原点超过 `map_radius` 的栅格。
+- **局部地图裁剪**：查询 `target_frame ← base_frame` 得到机器人当前位置，移除距机器人超过 `map_radius` 的栅格，使局部地图随机器人移动。
 - **可视化**：发布 `MarkerArray`（CUBE），按可通过性由红（不可通过）到绿（可通过）着色。
 - **自定义消息**：发布 `terrain_analyzer/msg/TerrainAnalysis`。
 - **代价地图转换**：`publishTerrainCostmap()` 将局部地形图转换为 `nav_msgs/OccupancyGrid`，由 `traversability` 映射 0~100 代价值（当前 `pointCloudCallback` 未调用该函数）。
@@ -32,15 +33,18 @@
 terrain_analyzer/
 ├── CMakeLists.txt                    # 构建脚本
 ├── package.xml                       # 功能包清单
+├── README.md
 ├── include/
 │   └── terrain_analyzer/
 │       └── terrain_analyzer.hpp      # 核心类与结果结构体声明
 ├── src/
 │   ├── terrain_analyzer.cpp          # 核心算法实现（库）
-│   ├── terrain_analyzer_node.cpp     # ROS 2 节点（可执行）
+│   ├── terrain_analyzer_node.cpp     # ROS 2 节点（可执行，含 TF 变换、建图、发布）
 │   └── test_terrain_analyzer.cpp     # 离线测试 / 演示程序（可执行）
-└── msg/
-    └── TerrainAnalysis.msg           # 自定义消息定义（已接入构建）
+├── msg/
+│   └── TerrainAnalysis.msg           # 自定义消息定义（已接入构建）
+├── config/                           # 预留参数目录（当前为空，未纳入 git）
+└── launch/                           # 预留 launch 目录（当前为空，未纳入 git）
 ```
 
 构建产物：
@@ -121,23 +125,52 @@ terrain_analyzer/
 
 ---
 
+## 坐标系与 TF 变换
+
+节点内部的栅格坐标全部位于 `target_frame`（默认 `odom`）：点云变换、栅格化、时序融合与地图裁剪都在该坐标系下完成，因此不同时刻的观测能落在同一张地图上累积。
+
+需要的 TF 关系：
+
+```
+odom  (target_frame)
+ ├── <点云 header.frame_id>      例如 livox_frame        → 用于把点云变换到 odom
+ └── base_link_fake (base_frame)                         → 用于取机器人当前位置，做地图裁剪
+```
+
+每帧点云回调做两次 `lookupTransform`，时间戳取点云 `header.stamp`，超时 `0.1 s`：
+
+| 查询结果 | target | source | 用途 |
+| --- | --- | --- | --- |
+| `transform` | `target_frame` | `msg->header.frame_id` | 逐点计算 `p_odom = R · p_lidar + t` |
+| `base_transform` | `target_frame` | `base_frame` | 取 `robot_x`、`robot_y` 作为裁剪中心 |
+
+任一次查询失败都会以 2 s 节流打印 `TF lookup failed` / `Base TF lookup failed` 并丢弃该帧。运行前建议确认 TF 树连通：
+
+```bash
+ros2 run tf2_ros tf2_echo odom livox_frame
+ros2 run tf2_ros tf2_echo odom base_link_fake
+```
+
+---
+
 ## 节点处理流程
 
-1. 从 `PointCloud2` 读取 `x`/`y`/`z`（要求 `float32`），跳过非有限值（NaN/Inf）。
-2. 若有效点数少于 `min_points`，告警并丢弃该帧。
-3. 按 `cell_size` 分组：`grid = floor(x / cell_size)`、`floor(y / cell_size)`，栅格中心为 `(index + 0.5) * cell_size`。
-4. 每个点数 ≥ `min_points` 的栅格调用 `TerrainAnalyzer::analyze()`；失败则跳过。
-5. 填充 `TerrainCell`，计算 `confidence` 与 `traversability`，分类 `terrain_type`，统计各类型数量。
-6. 融合进 `terrain_map_`（已存在则 EMA 融合，否则插入）。
-7. 移除距原点超过 `map_radius` 的栅格。
-8. 发布 `TerrainAnalysis`（取自融合后的局部地图）与 `MarkerArray`，并打印每格详情与类型汇总日志。
+1. 查询两次 TF（点云系 → `target_frame`、`base_frame` → `target_frame`）；任一失败则告警并丢弃该帧。
+2. 从 `PointCloud2` 读取 `x`/`y`/`z`（要求 `float32`），逐点用 TF 变换到 `target_frame`，跳过非有限值（NaN/Inf）。
+3. 按 `cell_size` 在 `target_frame` 的 XY 平面分组：`grid = floor(x / cell_size)`、`floor(y / cell_size)`，栅格中心为 `(index + 0.5) * cell_size`。
+4. 若整帧有效点数少于 `min_points`，告警并丢弃该帧（该检查位于分组循环之后）。
+5. 每个点数 ≥ `min_points` 的栅格调用 `TerrainAnalyzer::analyze()`；失败则跳过。
+6. 填充 `TerrainCell`（`z` 取该格 `mean_height`），计算 `confidence` 与 `traversability`，分类 `terrain_type`，统计各类型数量，并按 1 s 节流打印每格详情。
+7. 融合进 `terrain_map_`（已存在则 EMA 融合，否则插入）。
+8. 以机器人位置为中心，移除距离超过 `map_radius` 的栅格。
+9. 发布 `TerrainAnalysis`（取自融合、裁剪后的局部地图）与 `MarkerArray`，并打印地图格数与地形类型汇总日志。
 
 > 当前代码中还定义了 `/terrain_costmap` 的 `nav_msgs/msg/OccupancyGrid` 发布器（QoS 深度 10）及 `publishTerrainCostmap()` 转换函数；但 `pointCloudCallback` 尚未调用该函数，因此运行节点时暂不会实际发布 `/terrain_costmap`。该函数生成的代价地图参数如下：
 >
 > - `resolution = cell_size`
 > - 栅格尺寸：`ceil(2 * map_radius / cell_size) × ceil(2 * map_radius / cell_size)`
 > - 原点：`(-map_radius, -map_radius, 0)`
-> - `frame_id = base_link`
+> - `frame_id = base_link`（与栅格数据实际所在的 `target_frame` 不一致，见「已知问题」）
 > - 未覆盖栅格为 `-1`
 > - 已覆盖栅格代价：`round((1 - clamp(traversability, 0, 1)) * 100)`
 > - `slope > 30°` 的栅格强制为 `100`
@@ -149,6 +182,7 @@ terrain_analyzer/
 - Ubuntu 24.04
 - ROS 2 Jazzy
 - Eigen3（`/usr/include/eigen3`）
+- tf2 / tf2_ros / geometry_msgs（节点用于坐标变换，见「已知问题」中的声明缺失）
 - C++17，基于 colcon 的工作空间
 
 `package.xml` 中声明的依赖：
@@ -173,8 +207,6 @@ rosidl_default_runtime      # 运行依赖
 colcon build --packages-select terrain_analyzer
 ```
 
----
-
 ## 运行
 
 每次运行前先 source 环境：
@@ -194,30 +226,39 @@ ros2 run terrain_analyzer terrain_analyzer_node
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `pointcloud_topic` | string | `/livox/lidar` | 订阅的点云话题 |
+| `target_frame` | string | `odom` | 点云变换与地形栅格所在的目标坐标系 |
+| `base_frame` | string | `base_link_fake` | 机器人本体坐标系，用于取裁剪中心 |
 | `min_points` | int | `30` | 单个栅格少于该点数则跳过；整帧有效点数少于该值也丢弃 |
 | `cell_size` | double | `0.5` | 栅格边长（米） |
-| `map_radius` | double | `5.0` | 局部地图保留半径（米，距原点） |
+| `map_radius` | double | `5.0` | 局部地图保留半径（米，距机器人当前位置） |
 
 运行时可覆盖参数：
 
 ```bash
 ros2 run terrain_analyzer terrain_analyzer_node \
   --ros-args -p pointcloud_topic:=/points -p min_points:=50 \
-             -p cell_size:=0.4 -p map_radius:=8.0
+             -p cell_size:=0.4 -p map_radius:=8.0 \
+             -p target_frame:=odom -p base_frame:=base_link
 ```
 
 **订阅话题**
 
 - `pointcloud_topic` (`sensor_msgs/msg/PointCloud2`)，采用 `SensorDataQoS`。
 - 要求点云包含 `float32` 类型的 `x`、`y`、`z` 字段；非有限值会被自动过滤。
+- 要求点云 `header.frame_id` 与 `base_frame` 都能在 TF 中查到至 `target_frame` 的变换，否则整帧被丢弃。
 
 **发布话题**
 
 | 话题 | 类型 | QoS | 说明 |
 | --- | --- | --- | --- |
-| `/terrain_analysis` | `terrain_analyzer/msg/TerrainAnalysis` | 深度 10 | 当前局部地图全部栅格的分析结果 |
-| `/terrain_markers` | `visualization_msgs/msg/MarkerArray` | 深度 10 | CUBE Marker，`frame_id = base_link`，按 `traversability` 着色（`r = 1-t`、`g = t`、`b = 0`），`scale.z = 0.05`，`alpha = 0.8` |
+| `/terrain_analysis` | `terrain_analyzer/msg/TerrainAnalysis` | 深度 10 | 当前局部地图全部有效栅格的分析结果；`header` 沿用输入点云，但坐标值在 `target_frame` 下 |
+| `/terrain_markers` | `visualization_msgs/msg/MarkerArray` | 深度 10 | CUBE Marker，`frame_id = base_linkzh`（代码字面量，见「已知问题」），位置为栅格中心，`scale.x = scale.y = cell_size`、`scale.z = 0.05`，按 `traversability` 着色（`r = 1-t`、`g = t`、`b = 0`），`alpha = 0.8` |
+| `/terrain_costmap` | `nav_msgs/msg/OccupancyGrid` | 深度 10 | 发布器已创建，但回调中未调用 `publishTerrainCostmap()`，当前不会有数据 |
 
+**日志输出**
+
+- 每个有效栅格一行详情（1 s 节流）：栅格索引、中心坐标、地形类型、点数、坡度（度）、法向量、面状性、散乱性、特征值、高度标准差、置信度、可通过性。
+- 每帧一行 `Terrain map cell: N`（当前地图栅格数）与一行 `Terrain summary: FLAT=… | SLOPE=… | ROUGH=… | IRREGULAR=… | EDGE=… | UNKNOWN=…`（统计的是本帧新观测，不是整张地图）。
 
 ### 2. 离线测试 / 演示程序
 
@@ -229,7 +270,6 @@ ros2 run terrain_analyzer test_terrain_analyzer
 
 包含 4 个场景：水平面、30° 坡面、带高斯噪声的平面、平面 + 凸起异常点。
 
----
 
 ## 输出字段说明
 
@@ -256,11 +296,11 @@ ros2 run terrain_analyzer test_terrain_analyzer
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `header` | `std_msgs/Header` | 继承输入点云的时间戳与坐标系 |
-| `x` / `y` / `z` | `float64[]` | 栅格中心坐标（z 为融合后高度） |
+| `header` | `std_msgs/Header` | 继承输入点云的时间戳与坐标系（注意与下面坐标实际所在的 `target_frame` 不一致） |
+| `x` / `y` / `z` | `float64[]` | `target_frame` 下的栅格中心坐标（z 为融合后高度） |
 | `lambda1` / `lambda2` / `lambda3` | `float64[]` | PCA 特征值 |
 | `linearity` / `planarity` / `scattering` | `float64[]` | 几何特征 |
-| `normal_x` / `normal_y` / `normal_z` | `float64[]` | 法向量分量 |
+| `normal_x` / `normal_y` / `normal_z` | `float64[]` | 法向量分量（`target_frame` 下的单位向量） |
 | `slope` | `float64[]` | 坡度（弧度） |
 | `mean_height` / `height_std` | `float64[]` | 高度均值 / 标准差 |
 | `residual_mean` / `residual_std` | `float64[]` | 平面残差均值 / 标准差 |
