@@ -15,8 +15,13 @@
 #include<algorithm>
 #include<cstdint>
 
-#include<unordered_map>
+#include<unordered_map> 
 #include<functional>
+#include<tf2_ros/buffer.h>
+#include<tf2_ros/transform_listener.h>
+#include<tf2/exceptions.h>
+
+#include<geometry_msgs/msg/transform_stamped.hpp>
 
 struct GridIndex
 {
@@ -122,9 +127,14 @@ class TerrainAnalyzerNode : public rclcpp::Node
 {
     public:
       TerrainAnalyzerNode()
-      : Node("terrain_analyzer_node")
+      : Node("terrain_analyzer_node"),
+        tf_buffer_(this->get_clock()),
+        tf_listener_(tf_buffer_)
       {
         pointcloud_topic_ = this->declare_parameter<std::string>("pointcloud_topic","/livox/lidar");
+
+        target_frame_ = this->declare_parameter<std::string>("target_frame","odom");
+        base_frame_ = this->declare_parameter<std::string>("base_frame","base_link_fake");
 
         min_points_ = this->declare_parameter<int>("min_points",30);
         cell_size_ = this->declare_parameter<double>("cell_size",0.5);
@@ -242,6 +252,53 @@ class TerrainAnalyzerNode : public rclcpp::Node
       )
       {
         std::vector<Eigen::Vector3d> points;
+        //查询 livox_frame->odom
+        geometry_msgs::msg::TransformStamped transform;
+        try
+        {
+            transform = tf_buffer_.lookupTransform(
+                target_frame_,
+                msg->header.frame_id,
+                rclcpp::Time(msg->header.stamp),
+                rclcpp::Duration::from_seconds(0.1)
+            );
+        }
+        catch(const tf2::TransformException & ex)
+        {
+            RCLCPP_WARN_THROTTLE(
+                this->get_logger(),
+                *this->get_logger(),
+                2000,
+                "TF lookup failed: %s",
+                ex.what()
+            );
+            return;
+        }
+        //查询 base_link_fake->odom
+        geometry_msgs::msg::TransformStamped base_transform;
+        try
+        {
+            transform = tf_buffer_.lookupTransform(
+                target_frame_,
+                base_frame_,
+                rclcpp::Time(msg->header.stamp),
+                rclcpp::Duration::from_seconds(0.1)
+            );
+        }
+        catch(const tf2::TransformException & ex)
+        {
+            RCLCPP_WARN_THROTTLE(
+                this->get_logger(),
+                *this->get_logger(),
+                2000,
+                "Base TF lookup failed: %s",
+                ex.what()
+            );
+            return;
+        }
+
+        const double robot_x = base_transform.transform.translation.x;
+        const double robot_y = base_transform.transform.translation.y;
 
         try{
             sensor_msgs::PointCloud2ConstIterator<float> iter_x(*msg,"x");
@@ -253,9 +310,31 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 ++iter_x, ++iter_y, ++iter_z
             )
             {
-                const double x = static_cast<double>(*iter_x);
-                const double y = static_cast<double>(*iter_y);
-                const double z = static_cast<double>(*iter_z);
+               // 读取雷达坐标系下的点
+               Eigen::Vector3d point_lidar(
+                   static_cast<double>(*iter_x),
+                   static_cast<double>(*iter_y),
+                   static_cast<double>(*iter_z)
+               );
+               // 获取雷达到 odom 的旋转
+               Eigen::Quaterniond rotation(
+                   transform.transform.rotation.w,
+                   transform.transform.rotation.x,
+                   transform.transform.rotation.y,
+                   transform.transform.rotation.z 
+               );
+               // 获取雷达到 odom 的平移
+               Eigen::Vector3d translation(
+                   transform.transform.translation.x,
+                   transform.transform.translation.y,
+                   transform.transform.translation.z 
+               );
+               // 转换到 odom 坐标系
+               Eigen::Vector3d point_odom = rotation * point_lidar + translation;
+               
+               const double x = point_odom.x();
+               const double y = point_odom.y();
+               const double z = point_odom.z();
 
                 if (
                     !std::isfinite(x) ||
@@ -504,7 +583,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             visualization_msgs::msg::Marker marker;
 
             marker.header.stamp = this->now();
-            marker.header.frame_id = "base_link";
+            marker.header.frame_id = "base_linkzh";
 
             marker.ns = "terrain";
             marker.id = marker_id++;
@@ -541,7 +620,14 @@ class TerrainAnalyzerNode : public rclcpp::Node
         RCLCPP_INFO(this->get_logger(),"Terrain summary: " "FLAT=%d | " "SLOPE=%d | " "ROUGH=%d | " "IRREGULAR=%d | " "EDGE=%d | " "UNKNOWN=%d", flat_count,slope_count,rough_count,irregular_count,edge_count,unknown_count);
       }  
 
+      tf2_ros::Buffer tf_buffer_;
+      tf2_ros::TransformListener tf_listener_;
+
       std::string pointcloud_topic_;
+
+      std::string target_frame_;
+      std::string base_frame_;
+
       int min_points_;
       double cell_size_;
       double map_radius_;
