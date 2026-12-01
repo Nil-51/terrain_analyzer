@@ -14,6 +14,7 @@
 #include<vector>
 #include<algorithm>
 #include<cstdint>
+#include<stdexcept>
 
 #include<unordered_map> 
 #include<functional>
@@ -134,11 +135,25 @@ class TerrainAnalyzerNode : public rclcpp::Node
         pointcloud_topic_ = this->declare_parameter<std::string>("pointcloud_topic","/livox/lidar");
 
         target_frame_ = this->declare_parameter<std::string>("target_frame","odom");
-        base_frame_ = this->declare_parameter<std::string>("base_frame","base_link_fake");
-
+        //base_frame_ = this->declare_parameter<std::string>("base_frame","base_link_fake");
+        base_frame_ = this->declare_parameter<std::string>("base_frame","baselink");
+        
         min_points_ = this->declare_parameter<int>("min_points",30);
         cell_size_ = this->declare_parameter<double>("cell_size",0.5);
         map_radius_ = this->declare_parameter<double>("map_radius",5.0);
+
+        if(min_points_ < 3)
+        {
+            throw std::invalid_argument("min_points must be >= 3");
+        }
+        if(!std::isfinite(cell_size_) || cell_size_ <= 0.0)
+        {
+            throw std::invalid_argument("cell_size must be finite and > 0");
+        }
+        if(!std::isfinite(map_radius_) || map_radius_ <= 0.0) 
+        {
+            throw std::invalid_argument("map_radius must be finite and > 0");
+        }
 
         subscription_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
             pointcloud_topic_,
@@ -153,12 +168,12 @@ class TerrainAnalyzerNode : public rclcpp::Node
         RCLCPP_INFO(this->get_logger(),"PointCloud topic: %s",pointcloud_topic_.c_str());
       }
     private:
-      void publishTerrainCostmap()
+      void publishTerrainCostmap(double robot_x, double robot_y)
       {
         nav_msgs::msg::OccupancyGrid costmap;
 
         costmap.header.stamp = this->now();
-        costmap.header.frame_id = "base_link";
+        costmap.header.frame_id = target_frame_;
 
         costmap.info.resolution = static_cast<float>(cell_size_);
 
@@ -167,8 +182,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
         costmap.info.width = static_cast<uint32_t>(cells);
         costmap.info.height = static_cast<uint32_t>(cells);
 
-        costmap.info.origin.position.x = -map_radius_;
-        costmap.info.origin.position.y = -map_radius_;
+        costmap.info.origin.position.x = robot_x - map_radius_;
+        costmap.info.origin.position.y = robot_y - map_radius_;
         costmap.info.origin.position.z = 0.0;
 
         costmap.info.origin.orientation.w = 1.0;
@@ -182,8 +197,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
             if (!cell.valid)
                 continue;
 
-            const int grid_x = static_cast<int>(std::floor((cell.x + map_radius_) / cell_size_));
-            const int grid_y = static_cast<int>(std::floor((cell.y + map_radius_) / cell_size_));
+            const int grid_x = static_cast<int>(std::floor((cell.x - (robot_x - map_radius_)) / cell_size_));
+            const int grid_y = static_cast<int>(std::floor((cell.y - (robot_y - map_radius_)) / cell_size_));
 
             if (grid_x < 0 || grid_y < 0 || grid_x >= cells || grid_y >= cells)
             {
@@ -239,7 +254,21 @@ class TerrainAnalyzerNode : public rclcpp::Node
         fused.traversability = (1.0 - alpha) * old_cell.traversability + alpha * new_cell.traversability;
 
         fused.point_count = new_cell.point_count;
-        fused.normal = ((1.0 - alpha) * old_cell.normal + alpha * new_cell.normal).normalized();
+
+        Eigen::Vector3d new_normal = new_cell.normal;
+        if(old_cell.normal.dot(new_normal) < 0.0)
+        {
+            new_normal = -new_normal;
+        }
+        Eigen::Vector3d normal_sum = (1.0 - alpha) * old_cell.normal + alpha * new_normal;
+        if(normal_sum.norm() > 1e-6)
+        {
+            fused.normal = normal_sum.normalized();
+        }
+        else
+        {
+            fused.normal = old_cell.normal;
+        }
 
         fused.valid = true;
 
@@ -251,7 +280,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         const sensor_msgs::msg::PointCloud2::SharedPtr msg
       )
       {
-        std::vector<Eigen::Vector3d> points;
+       std::vector<Eigen::Vector3d> points;
         //查询 livox_frame->odom
         geometry_msgs::msg::TransformStamped transform;
         try
@@ -267,7 +296,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         {
             RCLCPP_WARN_THROTTLE(
                 this->get_logger(),
-                *this->get_logger(),
+                *this->get_clock(),
                 2000,
                 "TF lookup failed: %s",
                 ex.what()
@@ -278,7 +307,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         geometry_msgs::msg::TransformStamped base_transform;
         try
         {
-            transform = tf_buffer_.lookupTransform(
+            base_transform = tf_buffer_.lookupTransform(
                 target_frame_,
                 base_frame_,
                 rclcpp::Time(msg->header.stamp),
@@ -289,7 +318,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         {
             RCLCPP_WARN_THROTTLE(
                 this->get_logger(),
-                *this->get_logger(),
+                *this->get_clock(),
                 2000,
                 "Base TF lookup failed: %s",
                 ex.what()
@@ -305,6 +334,17 @@ class TerrainAnalyzerNode : public rclcpp::Node
             sensor_msgs::PointCloud2ConstIterator<float> iter_y(*msg,"y");
             sensor_msgs::PointCloud2ConstIterator<float> iter_z(*msg,"z");
 
+            Eigen::Quaterniond rotation(
+                transform.transform.rotation.w,
+                transform.transform.rotation.x,
+                transform.transform.rotation.y,
+                transform.transform.rotation.z
+            );
+            Eigen::Vector3d translation(
+                transform.transform.translation.x,
+                transform.transform.translation.y,
+                transform.transform.translation.z 
+            );
             for(
                 ; iter_x != iter_x.end(); 
                 ++iter_x, ++iter_y, ++iter_z
@@ -316,19 +356,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
                    static_cast<double>(*iter_y),
                    static_cast<double>(*iter_z)
                );
-               // 获取雷达到 odom 的旋转
-               Eigen::Quaterniond rotation(
-                   transform.transform.rotation.w,
-                   transform.transform.rotation.x,
-                   transform.transform.rotation.y,
-                   transform.transform.rotation.z 
-               );
-               // 获取雷达到 odom 的平移
-               Eigen::Vector3d translation(
-                   transform.transform.translation.x,
-                   transform.transform.translation.y,
-                   transform.transform.translation.z 
-               );
+              
                // 转换到 odom 坐标系
                Eigen::Vector3d point_odom = rotation * point_lidar + translation;
                
@@ -363,11 +391,6 @@ class TerrainAnalyzerNode : public rclcpp::Node
             grids[index].push_back(point);
         }
 
-        if (points.size() < static_cast<std::size_t>(min_points_))
-        {
-            RCLCPP_WARN_THROTTLE(this->get_logger(),*this->get_clock(),2000,"Too few valid points: %zu",points.size());
-            return;
-        }
 
         std::vector<TerrainCell> terrain_cells;
         int flat_count = 0;
@@ -510,9 +533,11 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 ++it;
             }
         }
+        publishTerrainCostmap(robot_x, robot_y);
 
         terrain_analyzer::msg::TerrainAnalysis terrain_msg;
-        terrain_msg.header = msg->header;
+        terrain_msg.header.stamp = msg->header.stamp;
+        terrain_msg.header.frame_id = target_frame_;
 
         for (const auto & item : terrain_map_)
         {
@@ -560,6 +585,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
         terrain_pub_->publish(terrain_msg);
 
         visualization_msgs::msg::MarkerArray marker_array;
+        // 清除上一帧的所有地形 Marker
+        visualization_msgs::msg::Marker delete_marker;
+        delete_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+        marker_array.markers.push_back(delete_marker);
 
         int marker_id = 0;
         for (const auto & item : terrain_map_)
@@ -572,7 +601,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             visualization_msgs::msg::Marker marker;
 
             marker.header.stamp = this->now();
-            marker.header.frame_id = "base_linkzh";
+            marker.header.frame_id = target_frame_;
 
             marker.ns = "terrain";
             marker.id = marker_id++;

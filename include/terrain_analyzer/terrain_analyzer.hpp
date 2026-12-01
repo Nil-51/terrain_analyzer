@@ -51,7 +51,7 @@ class TerrainAnalyzer
     private:
       Eigen::Vector3d computeCentroid(const std::vector<Eigen::Vector3d> & points);
 
-      Eigen:: Matrix3d computeCovariance(
+      Eigen::Matrix3d computeCovariance(
         const std::vector<Eigen::Vector3d> & points,
         const Eigen::Vector3d & centroid
       );

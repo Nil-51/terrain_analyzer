@@ -238,7 +238,7 @@ namespace terrain_analyzer
             std::size_t outliers = 0;
 
             for (const double residual : residuals){
-                if (residual > threshold){
+                if (std::abs(residual - mean) > threshold){
                     ++outliers;
                 }
             }
