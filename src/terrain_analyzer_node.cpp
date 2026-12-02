@@ -86,14 +86,15 @@ uint8_t classifyTerrain(const TerrainCell & cell)
     {
         return 3;
     }
+     if (cell.linearity > 0.6)
+    {
+        return 5;
+    }
     if (cell.planarity < 0.5)
     {
         return 4;
     }
-    if (cell.linearity > 0.6)
-    {
-        return 5;
-    }
+   
     return 0;
 };
 
@@ -188,9 +189,12 @@ class TerrainAnalyzerNode : public rclcpp::Node
         costmap.info.width = static_cast<uint32_t>(cells);
         costmap.info.height = static_cast<uint32_t>(cells);
 
-        costmap.info.origin.position.x = robot_x - map_radius_;
-        costmap.info.origin.position.y = robot_y - map_radius_;
+        costmap.info.origin.position.x = std::floor((robot_x - map_radius_) / cell_size_) * cell_size_;
+        costmap.info.origin.position.y = std::floor((robot_y - map_radius_) / cell_size_) * cell_size_;
         costmap.info.origin.position.z = 0.0;
+
+        const double origin_x = costmap.info.origin.position.x;
+        const double origin_y = costmap.info.origin.position.y;
 
         costmap.info.origin.orientation.w = 1.0;
 
@@ -203,8 +207,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
             if (!cell.valid)
                 continue;
 
-            const int grid_x = static_cast<int>(std::floor((cell.x - (robot_x - map_radius_)) / cell_size_));
-            const int grid_y = static_cast<int>(std::floor((cell.y - (robot_y - map_radius_)) / cell_size_));
+            const int grid_x = static_cast<int>(std::floor((cell.x - origin_x) / cell_size_));
+            const int grid_y = static_cast<int>(std::floor((cell.y - origin_y) / cell_size_));
 
             if (grid_x < 0 || grid_y < 0 || grid_x >= cells || grid_y >= cells)
             {
@@ -219,7 +223,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             {
                 cost = 100;
             }
-            costmap.data[index] = static_cast<int8_t>(cost);
+            costmap.data[index] = cost;
         }
         
         costmap_pub_->publish(costmap);
@@ -230,7 +234,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         const TerrainCell & new_cell
       )
       {
-        const double alpha = 0.3;
+        const double alpha = 0.5;
 
         TerrainCell fused = old_cell;
 
@@ -464,7 +468,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             const double max_traversable_slope = 30.0 * M_PI / 180.0;
 
             const double slope_score = std::max(0.0, 1.0 - cell.slope / (30.0 * M_PI / 180.0));
-            const double roughness_score = std::max(0.0, 1.0 - std::min(cell.scattering / 0.1, 1.0));
+            const double roughness_score = std::max(0.0, 1.0 - std::min(cell.residual_std / 0.05, 1.0));
 
             if (cell.slope > max_traversable_slope)
             {
@@ -472,7 +476,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             }
             else
             {
-                cell.traversability = 0.5 * slope_score + 0.3 * roughness_score + 0.2 * cell.confidence;
+                cell.traversability = 0.6 * slope_score + 0.4 * roughness_score;
             }
 
             cell.valid = true;
