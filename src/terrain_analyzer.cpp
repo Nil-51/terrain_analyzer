@@ -51,9 +51,11 @@ namespace terrain_analyzer
         //PCA平面残差统计
         computeResidualStatistics(points,centroid,result.normal,result.residual_mean,result.residual_std,result.outlier_ratio);
 
-        result.valid = true;
-
-        return result;  
+        if(!result.normal.allFinite() || !std::isfinite(result.slope) || !std::isfinite(result.linearity) || !std::isfinite(result.planarity) || !std::isfinite(result.scattering) || !std::isfinite(result.mean_height) || !std::isfinite(result.height_std) || !std::isfinite(result.residual_mean) || !std::isfinite(result.residual_std) || !std::isfinite(result.outlier_ratio))
+        {
+            return result;
+        }
+        result.valid = true;  
          
     }
     //质心计算
@@ -104,6 +106,16 @@ namespace terrain_analyzer
         }
         eigenvalues = solver.eigenvalues();
         eigenvectors = solver.eigenvectors();
+
+        if(!eigenvalues.allFinite() || !eigenvectors.allFinite())
+        {
+            return false;
+        }
+        if(eigenvalues(0) < -1e-9)
+        {
+            return false;
+        }
+        eigenvalues = eigenvalues.cwiseMax(0.0);
 
         return true;
     }
@@ -234,7 +246,7 @@ namespace terrain_analyzer
         stddev = std::sqrt(variance);
 
         if (stddev > 1e-12){
-            const double threshold = mean + 3.0 * stddev;
+            const double threshold = 3.0 * stddev;
             std::size_t outliers = 0;
 
             for (const double residual : residuals){

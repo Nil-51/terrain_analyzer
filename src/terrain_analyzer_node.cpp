@@ -142,7 +142,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         min_points_ = this->declare_parameter<int>("min_points", 30);
         cell_size_ = this->declare_parameter<double>("cell_size", 0.5);
         map_radius_ = this->declare_parameter<double>("map_radius", 5.0);
-        cell_timeout_ = this->declare_parameter<double>("cell_timeout_", 2.0);
+        cell_timeout_ = this->declare_parameter<double>("cell_timeout", 2.0);
 
         if(min_points_ < 3)
         {
@@ -535,7 +535,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             const double distance = std::sqrt(dx * dx + dy * dy);
             const double age = (now_ns - cell.last_update_ns) / 1e9;
             
-            if (distance > map_radius_ || ae > cell_timeout_)  
+            if (distance > map_radius_ || age > cell_timeout_)  
             {
                 it = terrain_map_.erase(it);
             }
