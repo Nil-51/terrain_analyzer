@@ -16,11 +16,30 @@ namespace terrain_analyzer
         if (points.size() < 3) {
             return result;
         }
+        for(const auto & point : points)
+        {
+            if(!point.allFinite())
+            {
+                return result;
+            }
+        }
 
         //计算质心
         const Eigen::Vector3d centroid = computeCentroid(points);
+        if(!centroid.allFinite())
+        {
+            return result;
+        }
         //计算协方差矩阵
         const Eigen::Matrix3d covariance = computeCovariance(points,centroid);
+        if(!covariance.allFinite())
+        {
+            return result;
+        }
+        if(covariance.trace() < 1e-12)
+        {
+            return result;
+        }
 
         //PCA
         Eigen::Vector3d eigenvalues;
@@ -35,7 +54,12 @@ namespace terrain_analyzer
         result.lambda2 = eigenvalues(1);
         result.lambda3 = eigenvalues(0);
 
-        result.normal = eigenvectors.col(0).normalized();
+        const Eigen::Vector3d normal = eigenvalues.col(0);
+        if(!normal.allFinite() || normal.norm() < 1e-12)
+        {
+            return result;
+        }
+        result.normal = normal.normalized();
 
         //坡度
         result.slope = computeSlope(result.normal);
