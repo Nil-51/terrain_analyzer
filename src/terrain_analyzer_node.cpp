@@ -60,6 +60,7 @@ struct TerrainCell
 
     std::size_t point_count = 0;
     bool valid = false;
+    int64_t last_update_ns = 0;
 
     double confidence = 0.0;
     double traversability = 0.0;
@@ -138,9 +139,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
         //base_frame_ = this->declare_parameter<std::string>("base_frame","base_link_fake");
         base_frame_ = this->declare_parameter<std::string>("base_frame","baselink");
         
-        min_points_ = this->declare_parameter<int>("min_points",30);
-        cell_size_ = this->declare_parameter<double>("cell_size",0.5);
-        map_radius_ = this->declare_parameter<double>("map_radius",5.0);
+        min_points_ = this->declare_parameter<int>("min_points", 30);
+        cell_size_ = this->declare_parameter<double>("cell_size", 0.5);
+        map_radius_ = this->declare_parameter<double>("map_radius", 5.0);
+        cell_timeout_ = this->declare_parameter<double>("cell_timeout_", 2.0);
 
         if(min_points_ < 3)
         {
@@ -153,6 +155,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
         if(!std::isfinite(map_radius_) || map_radius_ <= 0.0) 
         {
             throw std::invalid_argument("map_radius must be finite and > 0");
+        }
+        if(!std::isfinite(cell_timeout_) || cell_timeout_ <= 0.0)
+        {
+            throw std::invalid_argument("cell_timeout must be finite and > 0");
         }
 
         subscription_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -254,6 +260,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         fused.traversability = (1.0 - alpha) * old_cell.traversability + alpha * new_cell.traversability;
 
         fused.point_count = new_cell.point_count;
+        fused.last_update_ns = new_cell.last_update_ns;
 
         Eigen::Vector3d new_normal = new_cell.normal;
         if(old_cell.normal.dot(new_normal) < 0.0)
@@ -421,6 +428,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             const double center_z = grid_result.mean_height;
             
             TerrainCell cell;
+            cell.last_update_ns = this->now().nanoseconds();
 
             cell.x = center_x;
             cell.y = center_y;
@@ -515,6 +523,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 it->second = fuseTerrainCell(it->second, cell);
             }
         }
+
+        const int64_t now_ns = this->now().nanoseconds();
         for (auto it = terrain_map_.begin(); it != terrain_map_.end(); )
         {
             const auto & cell = it->second;
@@ -523,8 +533,9 @@ class TerrainAnalyzerNode : public rclcpp::Node
             const double dy = cell.y - robot_y;
 
             const double distance = std::sqrt(dx * dx + dy * dy);
-
-            if (distance > map_radius_)
+            const double age = (now_ns - cell.last_update_ns) / 1e9;
+            
+            if (distance > map_radius_ || ae > cell_timeout_)  
             {
                 it = terrain_map_.erase(it);
             }
@@ -649,6 +660,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
       int min_points_;
       double cell_size_;
       double map_radius_;
+      double cell_timeout_;
 
       terrain_analyzer::TerrainAnalyzer analyzer_;
 
