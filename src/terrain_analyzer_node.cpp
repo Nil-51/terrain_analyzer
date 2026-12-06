@@ -10,6 +10,7 @@
 #include<Eigen/Dense>
 
 #include<cmath>
+#include<chrono>
 #include<memory>
 #include<vector>
 #include<algorithm>
@@ -170,11 +171,150 @@ class TerrainAnalyzerNode : public rclcpp::Node
         terrain_pub_= this->create_publisher<terrain_analyzer::msg::TerrainAnalysis>("/terrain_analysis",10);
         marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/terrain_markers",10);
         costmap_pub_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>("/terrain_costmap",10);
+        timer_ = this->create_wall_timer(std::chrono::milliseconds(200),std::bind(&TerrainAnalyzerNode::cleanupTimerCallback,this));
 
         RCLCPP_INFO(this->get_logger(),"Terrain Analyzer started.");
         RCLCPP_INFO(this->get_logger(),"PointCloud topic: %s",pointcloud_topic_.c_str());
       }
     private:
+      void cleanupTimerCallback()
+      {
+        if(!have_robot_pose_)
+        {
+            return;
+        }
+        const int64_t now_ns = this->now().nanoseconds();
+
+        for(auto it = terrain_map_.begin(); it != terrain_map_.end();)
+        {
+            const auto & cell = it->second;
+            
+            const double dx = cell.x - last_robot_x_;
+            const double dy = cell.y - last_robot_y_;
+
+            const double distance = std::sqrt(dx * dx + dy * dy);
+            const double age = (now_ns - cell.last_update_ns) / 1e9;
+
+            if(distance > map_radius_ || age > cell_timeout_)
+            {
+                it = terrain_map_.erase(it);
+            } 
+            else
+            {
+                ++it;
+            }
+        }
+        publishTerrainCostmap(last_robot_x_, last_robot_y_);
+        builtin_interfaces::msg::Time stamp;
+        stamp.sec = static_cast<int32_t>(now_ns / 1000000000LL);
+        stamp.nanosec = static_cast<uint32_t>(now_ns % 1000000000LL);
+
+        publishTerrainAnalysisAndMarkers(stamp);
+      }
+    
+      void publishTerrainAnalysisAndMarkers(const builtin_interfaces::msg::Time & stamp)
+      {
+        terrain_analyzer::msg::TerrainAnalysis terrain_msg;
+        terrain_msg.header.stamp = stamp;
+        terrain_msg.header.frame_id = target_frame_;
+
+        for (const auto & item : terrain_map_)
+        {
+            const auto & cell = item.second;
+
+            if (!cell.valid)
+            {
+                continue;
+            }
+
+            terrain_msg.x.push_back(cell.x);
+            terrain_msg.y.push_back(cell.y);
+            terrain_msg.z.push_back(cell.z);
+
+            terrain_msg.lambda1.push_back(cell.lambda1);
+            terrain_msg.lambda2.push_back(cell.lambda2);
+            terrain_msg.lambda3.push_back(cell.lambda3);
+
+            terrain_msg.linearity.push_back(cell.linearity);
+            terrain_msg.planarity.push_back(cell.planarity);
+            terrain_msg.scattering.push_back(cell.scattering);
+
+            terrain_msg.normal_x.push_back(cell.normal.x());
+            terrain_msg.normal_y.push_back(cell.normal.y());
+            terrain_msg.normal_z.push_back(cell.normal.z());
+
+            terrain_msg.slope.push_back(cell.slope);
+
+            terrain_msg.mean_height.push_back(cell.z);
+            terrain_msg.height_std.push_back(cell.height_std);
+
+            terrain_msg.residual_mean.push_back(cell.residual_mean);
+            terrain_msg.residual_std.push_back(cell.residual_std);
+
+            terrain_msg.outlier_ratio.push_back(cell.outlier_ratio);
+
+            terrain_msg.terrain_type.push_back(cell.terrain_type);
+
+            terrain_msg.point_count.push_back(static_cast<uint32_t>(cell.point_count));
+
+            terrain_msg.confidence.push_back(cell.confidence);
+
+            terrain_msg.traversability.push_back(cell.traversability);
+        }
+        terrain_pub_->publish(terrain_msg);
+
+        visualization_msgs::msg::MarkerArray marker_array;
+        // 清除上一帧的所有地形 Marker
+        visualization_msgs::msg::Marker delete_marker;
+        delete_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+        marker_array.markers.push_back(delete_marker);
+
+        int marker_id = 0;
+        for (const auto & item : terrain_map_)
+        {
+            const auto & cell = item.second;
+            if (!cell.valid)
+            {
+                continue;
+            }
+            visualization_msgs::msg::Marker marker;
+
+            marker.header.stamp = stamp;
+            marker.header.frame_id = target_frame_;
+
+            marker.ns = "terrain";
+            marker.id = marker_id++;
+
+            marker.type = visualization_msgs::msg::Marker::CUBE;
+            marker.action = visualization_msgs::msg::Marker::ADD;
+
+            marker.pose.position.x = cell.x;
+            marker.pose.position.y = cell.y;
+            marker.pose.position.z = cell.z;
+
+            marker.pose.orientation.x = 0.0;
+            marker.pose.orientation.y = 0.0;
+            marker.pose.orientation.z = 0.0;
+            marker.pose.orientation.w = 1.0;
+
+            marker.scale.x = cell_size_;
+            marker.scale.y = cell_size_;
+
+            marker.scale.z = 0.05;
+
+            const double t = std::max(0.0, std::min(cell.traversability, 1.0));
+
+            marker.color.r = 1.0 - t;
+            marker.color.g = t;
+            marker.color.b = 0.0;
+
+            marker.color.a = 0.8;
+            marker_array.markers.push_back(marker);                                                                                   
+        }
+        RCLCPP_INFO(this->get_logger(),"Terrain map cell: %zu",terrain_map_.size());
+        marker_pub_->publish(marker_array);
+      }
+
       void publishTerrainCostmap(double robot_x, double robot_y)
       {
         nav_msgs::msg::OccupancyGrid costmap;
@@ -339,6 +479,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
         const double robot_x = base_transform.transform.translation.x;
         const double robot_y = base_transform.transform.translation.y;
+
+        last_robot_x_ = robot_x;
+        last_robot_y_ = robot_y;
+        have_robot_pose_ = true;
 
         try{
             sensor_msgs::PointCloud2ConstIterator<float> iter_x(*msg,"x");
@@ -537,7 +681,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             const double dy = cell.y - robot_y;
 
             const double distance = std::sqrt(dx * dx + dy * dy);
-            const double age = (now_ns - cell.last_update_ns) / 1e9;
+            const double age = static_cast<double>(now_ns - cell.last_update_ns) / 1e9;
             
             if (distance > map_radius_ || age > cell_timeout_)  
             {
@@ -549,106 +693,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             }
         }
         publishTerrainCostmap(robot_x, robot_y);
-
-        terrain_analyzer::msg::TerrainAnalysis terrain_msg;
-        terrain_msg.header.stamp = msg->header.stamp;
-        terrain_msg.header.frame_id = target_frame_;
-
-        for (const auto & item : terrain_map_)
-        {
-            const auto & cell = item.second;
-
-            if (!cell.valid)
-            {
-                continue;
-            }
-
-            terrain_msg.x.push_back(cell.x);
-            terrain_msg.y.push_back(cell.y);
-            terrain_msg.z.push_back(cell.z);
-
-            terrain_msg.lambda1.push_back(cell.lambda1);
-            terrain_msg.lambda2.push_back(cell.lambda2);
-            terrain_msg.lambda3.push_back(cell.lambda3);
-
-            terrain_msg.linearity.push_back(cell.linearity);
-            terrain_msg.planarity.push_back(cell.planarity);
-            terrain_msg.scattering.push_back(cell.scattering);
-
-            terrain_msg.normal_x.push_back(cell.normal.x());
-            terrain_msg.normal_y.push_back(cell.normal.y());
-            terrain_msg.normal_z.push_back(cell.normal.z());
-
-            terrain_msg.slope.push_back(cell.slope);
-
-            terrain_msg.mean_height.push_back(cell.z);
-            terrain_msg.height_std.push_back(cell.height_std);
-
-            terrain_msg.residual_mean.push_back(cell.residual_mean);
-            terrain_msg.residual_std.push_back(cell.residual_std);
-
-            terrain_msg.outlier_ratio.push_back(cell.outlier_ratio);
-
-            terrain_msg.terrain_type.push_back(cell.terrain_type);
-
-            terrain_msg.point_count.push_back(static_cast<uint32_t>(cell.point_count));
-
-            terrain_msg.confidence.push_back(cell.confidence);
-
-            terrain_msg.traversability.push_back(cell.traversability);
-        }
-        terrain_pub_->publish(terrain_msg);
-
-        visualization_msgs::msg::MarkerArray marker_array;
-        // 清除上一帧的所有地形 Marker
-        visualization_msgs::msg::Marker delete_marker;
-        delete_marker.action = visualization_msgs::msg::Marker::DELETEALL;
-        marker_array.markers.push_back(delete_marker);
-
-        int marker_id = 0;
-        for (const auto & item : terrain_map_)
-        {
-            const auto & cell = item.second;
-            if (!cell.valid)
-            {
-                continue;
-            }
-            visualization_msgs::msg::Marker marker;
-
-            marker.header.stamp = this->now();
-            marker.header.frame_id = target_frame_;
-
-            marker.ns = "terrain";
-            marker.id = marker_id++;
-
-            marker.type = visualization_msgs::msg::Marker::CUBE;
-            marker.action = visualization_msgs::msg::Marker::ADD;
-
-            marker.pose.position.x = cell.x;
-            marker.pose.position.y = cell.y;
-            marker.pose.position.z = cell.z;
-
-            marker.pose.orientation.x = 0.0;
-            marker.pose.orientation.y = 0.0;
-            marker.pose.orientation.z = 0.0;
-            marker.pose.orientation.w = 1.0;
-
-            marker.scale.x = cell_size_;
-            marker.scale.y = cell_size_;
-
-            marker.scale.z = 0.05;
-
-            const double t = std::max(0.0, std::min(cell.traversability, 1.0));
-
-            marker.color.r = 1.0 - t;
-            marker.color.g = t;
-            marker.color.b = 0.0;
-
-            marker.color.a = 0.8;
-            marker_array.markers.push_back(marker);                                                                                   
-        }
-        RCLCPP_INFO(this->get_logger(),"Terrain map cell: %zu",terrain_map_.size());
-        marker_pub_->publish(marker_array);
+        publishTerrainAnalysisAndMarkers(msg->header.stamp);
 
         RCLCPP_INFO(this->get_logger(),"Terrain summary: " "FLAT=%d | " "SLOPE=%d | " "ROUGH=%d | " "IRREGULAR=%d | " "EDGE=%d | " "UNKNOWN=%d", flat_count,slope_count,rough_count,irregular_count,edge_count,unknown_count);
       }  
@@ -666,6 +711,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
       double map_radius_;
       double cell_timeout_;
 
+      double last_robot_x_ = 0.0;
+      double last_robot_y_ = 0.0;
+      bool have_robot_pose_ = false;
+
       terrain_analyzer::TerrainAnalyzer analyzer_;
 
       std::unordered_map<GridIndex, TerrainCell, GridIndexHash> terrain_map_;
@@ -674,6 +723,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
       rclcpp::Publisher<terrain_analyzer::msg::TerrainAnalysis>::SharedPtr terrain_pub_;
       rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
       rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr costmap_pub_;
+      rclcpp::TimerBase::SharedPtr timer_;
 };
 
 int main(int argc,char ** argv)
