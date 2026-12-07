@@ -16,6 +16,7 @@
 #include<algorithm>
 #include<cstdint>
 #include<stdexcept>
+#include<unordered_set>
 
 #include<unordered_map> 
 #include<functional>
@@ -210,6 +211,75 @@ class TerrainAnalyzerNode : public rclcpp::Node
         stamp.nanosec = static_cast<uint32_t>(now_ns % 1000000000LL);
 
         publishTerrainAnalysisAndMarkers(stamp);
+      }
+
+      std::vector<std::vector<GridIndex>> findSlopeRegions()
+      {
+        std::unordered_set<GridIndex, GridIndexHash> visited;
+        std::vector<std::vector<GridIndex>> slope_regions;
+
+        for(const auto & item : terrain_map_)
+        {
+            const GridIndex & start_index = item.first;
+            const TerrainCell & start_cell = item.second;
+
+            if(!start_cell.valid || start_cell.terrain_type != 2)
+            {
+                continue;
+            }
+
+            if(visited.count(start_index) > 0)
+            {
+                continue;
+            }
+
+            std::vector<GridIndex> region;
+            std::vector<GridIndex> stack;
+
+            stack.push_back(start_index);
+            visited.insert(start_index);
+
+            while(!stack.empty())
+            {
+                GridIndex current = stack.back();
+                stack.pop_back();
+
+                region.push_back(current);
+
+                for(int dx = -1; dx <= 1; ++dx)
+                {
+                    for(int dy = -1; dy <= 1; ++dy)
+                    {
+                        if(dx == 0 && dy == 0)
+                        {
+                            continue;
+                        }
+                        GridIndex neighbor{current.x + dx, current.y + dy};
+                        auto it = terrain_map_.find(neighbor);
+
+                        if(it == terrain_map_.end())
+                        {
+                            continue;
+                        }
+                        const TerrainCell & neighbor_cell = it->second;
+
+                        if(!neighbor_cell.valid || neighbor_cell.terrain_type != 2)
+                        {
+                            continue;
+                        }
+                        if(visited.count(neighbor) > 0)
+                        {
+                            continue;
+                        }
+
+                        visited.insert(neighbor);
+                        stack.push_back(neighbor);
+                    }
+                }
+            }
+            slope_regions.push_back(region);
+        }
+        return slope_regions;
       }
     
       void publishTerrainAnalysisAndMarkers(const builtin_interfaces::msg::Time & stamp)
@@ -692,6 +762,54 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 ++it;
             }
         }
+
+        const auto slope_regions = findSlopeRegions();
+
+        for(std::size_t i = 0; i < slope_regions.size(); ++i)
+        {
+            const auto & region = slope_regions[i];
+
+            double slope_sum = 0.0;
+            double max_slope = 0.0;
+
+            double center_x = 0.0;
+            double center_y = 0.0;
+
+            std::size_t valid_count = 0;
+
+            for(const auto & index : region)
+            {
+                auto it = terrain_map_.find(index);
+                if(it == terrain_map_.end() || !it->second.valid)
+                {
+                    continue;
+                }
+
+                const auto & cell = it->second;
+                slope_sum += cell.slope;
+                max_slope = std::max(max_slope, cell.slope);
+
+                center_x += cell.x;
+                center_y += cell.y;
+
+                ++valid_count;
+            }
+
+            if(valid_count == 0)
+            {
+                continue;
+            }
+            const double average_slope = slope_sum / valid_count;
+
+            center_x /= valid_count;
+            center_y /= valid_count;
+            
+            const double area = static_cast<double>(valid_count) * cell_size_ * cell_size_;
+
+            RCLCPP_INFO(this->get_logger(), "Slope Region %zu | Cells=%zu | Area=%.2f m2 |" "Center=(%.2f, %.2f) | Average Slope=%.2f deg |" "Maximum Slope=%.2f deg", i, valid_count, area, center_x, center_y, average_slope * 180.0 / M_PI, max_slope * 180.0 / M_PI);
+        }
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Detected slope regions: %zu", slope_regions.size());
+
         publishTerrainCostmap(robot_x, robot_y);
         publishTerrainAnalysisAndMarkers(msg->header.stamp);
 
