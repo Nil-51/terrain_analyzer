@@ -868,32 +868,30 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 max_slope = std::max(max_slope, cell.slope);
 
                 Eigen::Vector3d normal = cell.normal;
-                if(!normal.allFinite())
+                if(normal.allFinite())
                 {
-                    continue;
+                    const double normal_norm = normal.norm();
+                    
+                     if(normal_norm >= 1e-6)
+                     {
+                        normal.normalize();
+
+                         if(normal.z() < 0.0)
+                         {
+                            normal = -normal;
+                         }
+                         const double horizontal_norm = std::hypot(normal.x(), normal.y());
+
+                         if(horizontal_norm > 1e-6)
+                         {
+                            uphill_x_sum += -normal.x() / horizontal_norm;
+                            uphill_y_sum += -normal.y() / horizontal_norm;
+
+                            ++uphill_direction_count;
+                         }
+                     }
                 }
-                const double normal_norm = normal_norm();
-
-                if(normal_norm < 1e-6)
-                {
-                    continue;
-                }
-
-                if(normal.z() < 0.0)
-                {
-                    normal = -normal;
-                }
-
-                const double horizontal_norm = std::hypot(normal.x(), normal.y());
-
-                if(horizontal_norm > 1e-6)
-                {
-                    uphill_x_sum += -normal.x() / horizontal_norm;
-                    uphill_y_sum += -normal.y() / horizontal_norm;
-
-                    ++uphill_direction_count;
-                }
-
+            
                 center_x += cell.x;
                 center_y += cell.y;
 

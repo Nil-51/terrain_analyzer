@@ -69,7 +69,14 @@ namespace terrain_analyzer
         {
             return result;
         }
-        result.normal = normal.normalized();
+        normal.normalize();
+
+        if(normal.z() < 0.0)
+        {
+            normal = -normal;
+        }
+        result.normal = normal;
+        
 
         //坡度
         result.slope = computeSlope(result.normal);
