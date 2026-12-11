@@ -381,6 +381,58 @@ class TerrainAnalyzerNode : public rclcpp::Node
             marker.color.a = 0.8;
             marker_array.markers.push_back(marker);                                                                                   
         }
+
+        const auto slope_regions = findSlopeRegions();
+        int slope_marker_id = 0;
+        for(const auto & region : slope_regions)
+        {
+            if(region.size() < 3)
+            {
+                continue;
+            }
+            visualization_msgs::msg::Marker slope_marker;
+
+            slope_marker.header.stamp = stamp;
+            slope_marker.header.frame_id = target_frame_;
+
+            slope_marker.ns = "slope_regions";
+            slope_marker.id = slope_marker_id++;
+
+            slope_marker.type = visualization_msgs::msg::Marker::CUBE_LIST;
+            slope_marker.action = visualization_msgs::msg::Marker::ADD;
+
+            slope_marker.pose.orientation.w = 1.0;
+
+            slope_marker.scale.x = cell_size_;
+            slope_marker.scale.y = cell_size_;
+            slope_marker.scale.z = 0.08;
+
+            slope_marker.color.r = 0.0;
+            slope_marker.color.g = 0.3;
+            slope_marker.color.b = 1.0;
+            slope_marker.color.a = 0.9;
+
+            for(const auto & index : region)
+            {
+                auto it = terrain_map_.find(index);
+                if(it == terrain_map_.end() || !it->second.valid)
+                {
+                    continue;
+                }
+                geometry_msgs::msg::Point point;
+
+                point.x = it->second.x;
+                point.y = it->second.y;
+                point.z = it->second.z + 0.08;
+
+                slope_marker.points.push_back(point);
+            }
+
+            if(!slope_marker.points.empty())
+            {
+                marker_array.markers.push_back(slope_marker);
+            }
+        }
         RCLCPP_INFO(this->get_logger(),"Terrain map cell: %zu",terrain_map_.size());
         marker_pub_->publish(marker_array);
       }
@@ -796,6 +848,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
             }
 
             if(valid_count == 0)
+            {
+                continue;
+            }
+            if(valid_count < 3)
             {
                 continue;
             }
