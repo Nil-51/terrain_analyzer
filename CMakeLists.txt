@@ -29,6 +29,7 @@ include_directories(
 rosidl_generate_interfaces(
   ${PROJECT_NAME}
   "msg/TerrainAnalysis.msg"
+  "msg/SlopeRegions.msg"
   DEPENDENCIES
   std_msgs
 )

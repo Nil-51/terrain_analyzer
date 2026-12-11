@@ -1,5 +1,6 @@
 #include "terrain_analyzer/terrain_analyzer.hpp"
 #include "terrain_analyzer/msg/terrain_analysis.hpp"
+#include "terrain_analyzer/msg/slope_regions.hpp"
 
 #include<rclcpp/rclcpp.hpp>
 #include<sensor_msgs/msg/point_cloud2.hpp>
@@ -10,6 +11,7 @@
 #include<Eigen/Dense>
 
 #include<cmath>
+#include<limits>
 #include<chrono>
 #include<memory>
 #include<vector>
@@ -172,6 +174,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         terrain_pub_= this->create_publisher<terrain_analyzer::msg::TerrainAnalysis>("/terrain_analysis",10);
         marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/terrain_markers",10);
         costmap_pub_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>("/terrain_costmap",10);
+        slope_regions_pub_ = this->create_publisher<terrain_analyzer::msg::SlopeRegions>("/slope_regions", 10);
         timer_ = this->create_wall_timer(std::chrono::milliseconds(200),std::bind(&TerrainAnalyzerNode::cleanupTimerCallback,this));
 
         RCLCPP_INFO(this->get_logger(),"Terrain Analyzer started.");
@@ -817,6 +820,11 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
         const auto slope_regions = findSlopeRegions();
 
+        terrain_analyzer::msg::SlopeRegions slope_regions_msg;
+
+        slope_regions_msg.header.stamp = msg->header.stamp;
+        slope_regions_msg.header.frame_id = target_frame_;
+
         for(std::size_t i = 0; i < slope_regions.size(); ++i)
         {
             const auto & region = slope_regions[i];
@@ -827,7 +835,16 @@ class TerrainAnalyzerNode : public rclcpp::Node
             double center_x = 0.0;
             double center_y = 0.0;
 
+            double sum_xx = 0.0;
+            double sum_yy = 0.0;
+            double sum_xy = 0.0;
+
             std::size_t valid_count = 0;
+
+            double min_x = 0.0;
+            double max_x = 0.0;
+            double min_y = 0.0;
+            double max_y = 0.0;
 
             for(const auto & index : region)
             {
@@ -844,6 +861,24 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 center_x += cell.x;
                 center_y += cell.y;
 
+                sum_xx += cell.x * cell.x;
+                sum_yy += cell.y * cell.y;
+                sum_xy += cell.x * cell.y;
+
+                if(valid_count == 0)
+                {
+                    min_x = cell.x;
+                    max_x = cell.x;
+                    min_y = cell.y;
+                    max_y = cell.y;
+                }
+                else
+                {
+                    min_x = std::min(min_x, cell.x);
+                    max_x = std::max(max_x, cell.x);
+                    min_y = std::min(min_y, cell.y);
+                    max_y = std::max(max_y, cell.y);
+                }
                 ++valid_count;
             }
 
@@ -859,12 +894,107 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             center_x /= valid_count;
             center_y /= valid_count;
+
+            const double covariance_xx = sum_xx / valid_count - center_x * center_x;
+            const double covariance_yy = sum_yy / valid_count - center_y * center_y;
+            const double covariance_xy = sum_xy / valid_count - center_x * center_y;
+
+            const double orientation = 0.5 * std::atan2(2.0 * covariance_xy, covariance_xx - covariance_yy);
+
+            const double cos_theta = std::cos(orientation);
+            const double sin_theta = std::sin(orientation);
+
+            double min_u = std::numeric_limits<double>::max();
+            double max_u = std::numeric_limits<double>::lowest();
+            double min_v = std::numeric_limits<double>::max();
+            double max_v = std::numeric_limits<double>::lowest();
+
+            for(const auto & index : region)
+            {
+                auto it = terrain_map_.find(index);
+                if(it == terrain_map_.end() || !it->second.valid)
+                continue;
+
+                const auto & cell = it->second;
+
+                const double dx = cell.x - center_x;
+                const double dy = cell.y - center_y;
+
+                const double u = dx * cos_theta + dy * sin_theta;
+                const double v = -dx * sin_theta + dy * cos_theta;
+
+                min_u = std::min(min_u, u);
+                max_u = std::max(max_u, u);
+                min_v = std::min(min_v, v);
+                max_v = std::max(max_v, v);
+            }
+
+            const double half_extent = cell_size_ * 0.5 * (std::abs(cos_theta) + std::abs(sin_theta));
+            const double principal_length = max_u - min_u + 2.0 * half_extent;
+            const double principal_width = max_v - min_v + 2.0 * half_extent;
             
             const double area = static_cast<double>(valid_count) * cell_size_ * cell_size_;
 
+            const uint32_t region_id = static_cast<uint32_t>(slope_regions_msg.region_id.size());
+
+            slope_regions_msg.region_id.push_back(region_id);
+
+            slope_regions_msg.center_x.push_back(center_x);
+            slope_regions_msg.center_y.push_back(center_y);
+
+            const double half_cell = cell_size_ * 0.5;
+
+            slope_regions_msg.min_x.push_back(min_x - half_cell);
+            slope_regions_msg.max_x.push_back(max_x + half_cell);
+            slope_regions_msg.min_y.push_back(min_y - half_cell);
+            slope_regions_msg.max_y.push_back(max_y + half_cell);
+            
+            const double region_width = (max_x - min_x) + cell_size_;
+            const double region_height = (max_y - min_y) + cell_size_;
+
+            slope_regions_msg.width.push_back(region_width);
+            slope_regions_msg.height.push_back(region_height);
+
+            slope_regions_msg.orientation.push_back(orientation);
+            slope_regions_msg.principal_length.push_back(principal_length);
+            slope_regions_msg.principal_width.push_back(principal_width);
+
+            slope_regions_msg.area.push_back(area);
+
+            slope_regions_msg.average_slope.push_back(average_slope);
+            slope_regions_msg.maximum_slope.push_back(max_slope);
+
+            slope_regions_msg.cell_count.push_back(static_cast<uint32_t>(valid_count));
+
             RCLCPP_INFO(this->get_logger(), "Slope Region %zu | Cells=%zu | Area=%.2f m2 |" "Center=(%.2f, %.2f) | Average Slope=%.2f deg |" "Maximum Slope=%.2f deg", i, valid_count, area, center_x, center_y, average_slope * 180.0 / M_PI, max_slope * 180.0 / M_PI);
         }
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Detected slope regions: %zu", slope_regions.size());
+
+        const std::size_t region_count = slope_regions_msg.region_id.size();
+
+        if(
+            slope_regions_msg.center_x.size() != region_count ||
+            slope_regions_msg.center_y.size() != region_count ||
+            slope_regions_msg.min_x.size() != region_count ||
+            slope_regions_msg.max_x.size() != region_count ||
+            slope_regions_msg.min_y.size() != region_count ||
+            slope_regions_msg.max_y.size() != region_count ||
+            slope_regions_msg.width.size() != region_count ||
+            slope_regions_msg.height.size() != region_count ||
+            slope_regions_msg.orientation.size() != region_count ||
+            slope_regions_msg.principal_length.size() != region_count ||
+            slope_regions_msg.principal_width.size() != region_count ||
+            slope_regions_msg.area.size() != region_count ||
+            slope_regions_msg.average_slope.size() != region_count ||
+            slope_regions_msg.maximum_slope.size() != region_count ||
+            slope_regions_msg.cell_count.size() != region_count
+        )
+        {
+            RCLCPP_ERROR(this->get_logger(), "SlopeRegions message has inconsistent array sizes!");
+            return;
+        }
+
+        slope_regions_pub_->publish(slope_regions_msg);
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000, "Published slope regions: %zu", slope_regions_msg.region_id.size());
 
         publishTerrainCostmap(robot_x, robot_y);
         publishTerrainAnalysisAndMarkers(msg->header.stamp);
@@ -895,6 +1025,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
       rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr subscription_;
       rclcpp::Publisher<terrain_analyzer::msg::TerrainAnalysis>::SharedPtr terrain_pub_;
+      rclcpp::Publisher<terrain_analyzer::msg::SlopeRegions>::SharedPtr slope_regions_pub_;
       rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
       rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr costmap_pub_;
       rclcpp::TimerBase::SharedPtr timer_;
