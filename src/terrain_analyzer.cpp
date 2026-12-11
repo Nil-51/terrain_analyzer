@@ -54,7 +54,17 @@ namespace terrain_analyzer
         result.lambda2 = eigenvalues(1);
         result.lambda3 = eigenvalues(0);
 
-        const Eigen::Vector3d normal = eigenvalues.col(0);
+        if(eigenvalues(2) <= 1e-12)
+        {
+            return result;
+        }
+
+        if(eigenvalues(1) <= eigenvalues(2) * 1e-6)
+        {
+            return result;
+        }
+
+        const Eigen::Vector3d normal = eigenvectors.col(0);
         if(!normal.allFinite() || normal.norm() < 1e-12)
         {
             return result;
@@ -80,8 +90,9 @@ namespace terrain_analyzer
             return result;
         }
         result.valid = true;  
-         
+        return result;
     }
+    
     //质心计算
     Eigen::Vector3d TerrainAnalyzer::computeCentroid(
         const std::vector<Eigen::Vector3d> & points
