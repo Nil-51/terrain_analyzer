@@ -13,6 +13,10 @@ float64[] max_y
 float64[] width
 float64[] height
 
+float64[] uphill_direction
+bool[] uphill_direction_valid
+
+#坡面沿x轴延伸
 float64[] orientation
 float64[] principal_length
 float64[] principal_width

@@ -545,6 +545,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
         {
             fused.normal = old_cell.normal;
         }
+        if(fused.normal.z() < 0.0)
+        {
+            fused.normal = -fused.normal;
+        }
 
         fused.valid = true;
 
@@ -835,6 +839,11 @@ class TerrainAnalyzerNode : public rclcpp::Node
             double center_x = 0.0;
             double center_y = 0.0;
 
+            double uphill_x_sum = 0.0;
+            double uphill_y_sum = 0.0;
+
+            std::size_t uphill_direction_count = 0;
+
             double sum_xx = 0.0;
             double sum_yy = 0.0;
             double sum_xy = 0.0;
@@ -857,6 +866,33 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 const auto & cell = it->second;
                 slope_sum += cell.slope;
                 max_slope = std::max(max_slope, cell.slope);
+
+                Eigen::Vector3d normal = cell.normal;
+                if(!normal.allFinite())
+                {
+                    continue;
+                }
+                const double normal_norm = normal_norm();
+
+                if(normal_norm < 1e-6)
+                {
+                    continue;
+                }
+
+                if(normal.z() < 0.0)
+                {
+                    normal = -normal;
+                }
+
+                const double horizontal_norm = std::hypot(normal.x(), normal.y());
+
+                if(horizontal_norm > 1e-6)
+                {
+                    uphill_x_sum += -normal.x() / horizontal_norm;
+                    uphill_y_sum += -normal.y() / horizontal_norm;
+
+                    ++uphill_direction_count;
+                }
 
                 center_x += cell.x;
                 center_y += cell.y;
@@ -894,6 +930,22 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             center_x /= valid_count;
             center_y /= valid_count;
+
+            const double uphill_norm = std::hypot(uphill_x_sum, uphill_y_sum);
+            
+            double uphill_direction = 0.0;
+            bool uphill_direction_valid = false;
+
+            const double direction_consistency = 
+                uphill_direction_count > 0
+                    ? uphill_norm / static_cast<double>(uphill_direction_count)
+                    : 0.0;
+            if(uphill_direction_count > 0 && direction_consistency > 0.1)
+            {
+                uphill_direction = std::atan2(uphill_y_sum, uphill_x_sum);
+                uphill_direction_valid = true;
+            }
+
 
             const double covariance_xx = sum_xx / valid_count - center_x * center_x;
             const double covariance_yy = sum_yy / valid_count - center_y * center_y;
@@ -964,6 +1016,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
             slope_regions_msg.average_slope.push_back(average_slope);
             slope_regions_msg.maximum_slope.push_back(max_slope);
 
+            // 保存区域平均上坡方向及其有效性
+            slope_regions_msg.uphill_direction.push_back(uphill_direction);
+            slope_regions_msg.uphill_direction_valid.push_back(uphill_direction_valid);
+
             slope_regions_msg.cell_count.push_back(static_cast<uint32_t>(valid_count));
 
             RCLCPP_INFO(this->get_logger(), "Slope Region %zu | Cells=%zu | Area=%.2f m2 |" "Center=(%.2f, %.2f) | Average Slope=%.2f deg |" "Maximum Slope=%.2f deg", i, valid_count, area, center_x, center_y, average_slope * 180.0 / M_PI, max_slope * 180.0 / M_PI);
@@ -986,6 +1042,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
             slope_regions_msg.area.size() != region_count ||
             slope_regions_msg.average_slope.size() != region_count ||
             slope_regions_msg.maximum_slope.size() != region_count ||
+            slope_regions_msg.uphill_direction.size() != region_count ||
+            slope_regions_msg.uphill_direction_valid.size() != region_count ||
             slope_regions_msg.cell_count.size() != region_count
         )
         {
