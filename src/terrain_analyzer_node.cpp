@@ -833,6 +833,21 @@ class TerrainAnalyzerNode : public rclcpp::Node
             current_ground_map[index] = {cell.ground_height, cell.ground_valid};
         }
 
+        std::vector<double> point_ground_heights(points.size(), 0.0);
+        std::vector<uint8_t> point_ground_valid(points.size(), 0);
+
+        for(std::size_t i = 0; i < points.size(); ++i)
+        {
+            const auto it = current_ground_map.find(point_grid_indices[i]);
+            if(it == current_ground_map.end() || !it->second.second)
+            {
+                continue;
+            }
+
+            point_ground_heights[i] = it->second.first;
+            point_ground_valid[i] = 1;
+        }
+
         std::vector<double> point_relative_heights(points.size(), 0.0);
         for(std::size_t i = 0; i< points.size(); ++i)
         {
@@ -856,6 +871,98 @@ class TerrainAnalyzerNode : public rclcpp::Node
             {
                 roof_candidate_points.push_back(points[i]);
             }
+        }
+
+        const double roof_cell_size = 0.1;
+
+        std::unordered_map<GridIndex, int, GridIndexHash> roof_grid_counts;
+        for(const auto & point : roof_candidate_points)
+        {
+            const int grid_x = static_cast<int>(std::floor(point.x() / roof_cell_size));
+            const int grid_y = static_cast<int>(std::floor(point.y() / roof_cell_size));
+
+            GridIndex index{grid_x, grid_y};
+
+            roof_grid_counts[index]++;
+        }
+
+        std::unordered_map<GridIndex, int, GridIndexHash> roof_neighbor_counts;
+        for(const auto & item : roof_grid_counts)
+        {
+            const GridIndex & index = item.first;
+            int neighbor_count = 0;
+
+            for(int dx = -1; dx <= 1; ++dx)
+            {
+                for(int dy = -1; dy <= 1; ++dy)
+                {
+                    if(dx == 0 && dy == 0)
+                    {
+                        continue;
+                    }
+
+                    GridIndex neighbor{index.x + dx, index.y + dy};
+
+                    if(roof_grid_counts.find(neighbor) != roof_grid_counts.end())
+                    {
+                        neighbor_count++;
+                    }
+                }
+            }
+            roof_neighbor_counts[index] = neighbor_count;
+        }
+
+        std::unordered_set<GridIndex, GridIndexHash> roof_visited;
+        std::vector<std::vector<GridIndex>> roof_components;
+
+        for(const auto & item : roof_grid_counts)
+        {
+            const GridIndex & start_index = item.first;
+            if(roof_visited.count(start_index) > 0)
+            {
+                continue;
+            }
+
+            std::vector<GridIndex> stack;
+            std::vector<GridIndex> component;
+
+            stack.push_back(start_index);
+            roof_visited.insert(start_index);
+
+            while(!stack.empty())
+            {
+                GridIndex current = stack.back();
+                stack.pop_back();
+
+                component.push_back(current);
+
+                for(int dx = -1; dx <= 1; ++dx)
+                {
+                    for(int dy = -1; dy <= 1; ++dy)
+                    {
+                        if(dx == 0 && dy == 0)
+                        {
+                            continue;
+                        }
+
+                        GridIndex neighbor{current.x + dx, current.y + dy};
+                        
+                        if(roof_grid_counts.find(neighbor) == roof_grid_counts.end())
+                        {
+                            continue;
+                        }
+                        if(roof_visited.count(neighbor) > 0)
+                        {
+                            continue;
+                        }
+                        
+                        roof_visited.insert(neighbor);
+                        stack.push_back(neighbor);
+                    }
+                }
+            }
+
+            roof_components.push_back(component);
         }
 
         for (const auto & cell : terrain_cells)
