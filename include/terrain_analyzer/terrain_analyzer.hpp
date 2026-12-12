@@ -30,6 +30,10 @@ namespace terrain_analyzer
         double mean_height = 0.0;
         double height_std = 0.0;
 
+        //地面高度估计
+        double ground_height = 0.0;
+        bool ground_valid = false;
+
         //PCA平面残差统计
         double residual_mean = 0.0;
         double residual_std = 0.0;
@@ -71,6 +75,11 @@ class TerrainAnalyzer
         const std::vector<Eigen::Vector3d> & points,
         double & mean,
         double & stddev 
+      );
+
+      bool computeGroundHeight(
+        const std::vector<Eigen::Vector3d> & points,
+        double & ground_height
       );
 
       void computeResidualStatistics(

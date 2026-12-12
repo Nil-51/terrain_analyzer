@@ -7,7 +7,9 @@
 namespace terrain_analyzer
 {
     TerrainResult TerrainAnalyzer::analyze(
-        const std::vector<Eigen::Vector3d> & points
+        const std::vector<Eigen::Vector3d> & points,
+        double grid_center_x,
+        double grid_center_y
     )
     {
         TerrainResult result;
@@ -64,7 +66,7 @@ namespace terrain_analyzer
             return result;
         }
 
-        const Eigen::Vector3d normal = eigenvectors.col(0);
+        Eigen::Vector3d normal = eigenvectors.col(0);
         if(!normal.allFinite() || normal.norm() < 1e-12)
         {
             return result;
@@ -88,6 +90,9 @@ namespace terrain_analyzer
 
         //高度统计
         computeHeightStatistics(points,result.mean_height,result.height_std);
+
+        //地面高度估计
+        result.ground_valid = computeGroundHeight(points, grid_center_x, grid_center_y, result.ground_height);
 
         //PCA平面残差统计
         computeResidualStatistics(points,centroid,result.normal,result.residual_mean,result.residual_std,result.outlier_ratio);
@@ -245,6 +250,98 @@ namespace terrain_analyzer
         variance /=static_cast<double>(points.size());
         
         stddev = std::sqrt(variance);
+    }
+
+    bool TerrainAnalyzer::computeGroundHeight(
+        const std::vector<Eigen::Vector3d> & points,
+        double grid_center_x,
+        double grid_center_y,
+        double & ground_height
+    )
+    {
+        if(points.size() <6)
+        {
+            return false;
+        }
+
+        std::vector<Eigen::Vector3d> sorted_points;
+        sorted_points.reserve(points.size());
+
+        for(const auto & point : points)
+        {
+            if(point.allFinite())
+            {
+                sorted_points.push_back(point);
+            }
+        }
+        if(sorted_points.size() < 6)
+        {
+            return false;
+        }
+
+        std::sort(
+            sorted_points.begin(),
+            sorted_points.end(),
+            [](const Eigen::Vector3d & a, const Eigen::Vector3d & b)
+            {
+                return a.z() < b.z();
+            }
+        );
+        const std::size_t candidate_count = std::max<std::size_t>(6, static_cast<std::size_t>(std::ceil(sorted_points.size() * 0.4)));
+
+        if(candidate_count > sorted_points.size())
+        {
+            return false;
+        }
+
+        Eigen::MatrixXd A(candidate_count, 3);
+        Eigen::VectorXd B(candidate_count);
+
+        for(std::size_t i = 0; i < candidate_count; ++i)
+        {
+            const auto & point = sorted_points[i];
+
+            A(i, 0) = point.x();
+            A(i, 1) = point.y();
+            A(i, 2) = 1.0;
+
+            B(i) = point.z();
+        }
+
+        const Eigen::Vector3d coefficients = A.colPivHouseholderQr().solve(B);
+        if(!coefficients.allFinite())
+        {
+            return false;
+        }
+
+        const double a = coefficients(0);
+        const double b = coefficients(1);
+        const double c = coefficients(2);
+
+        const double slope = std::atan(std::sqrt(a * a + b * b));
+        if(!std::isfinite(slope) || slope > 35.0 * M_PI / 180.0)
+        {
+            return false;
+        }
+
+        double squared_error = 0.0;
+        for(std::size_t i = 0; i < candidate_count; ++i)
+        {
+            const auto & point = sorted_points[i];
+            const double predicted_z = a * point.x() + b * point.y() + c;
+            const double error = point.z() - predicted_z;
+
+            squared_error += error * error;
+        }
+ 
+        const double rmse = std::sqrt(squared_error / static_cast<double>(candidate_count));
+        if(!std::isfinite(rmse) || rmse > 0.06)
+        {
+            return false;
+        }
+
+        ground_height = a * grid_center_x + b * grid_center_y + c;
+        return std::isfinite(ground_height);
     }
 
     //平面残差Gaussian
