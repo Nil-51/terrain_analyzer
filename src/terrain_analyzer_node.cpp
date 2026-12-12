@@ -843,6 +843,21 @@ class TerrainAnalyzerNode : public rclcpp::Node
             point_relative_heights[i] = points[i].z() - point_ground_heights[i];
         }
 
+        std::vector<Eigen::Vector3d> roof_candidate_points;
+        for(std::size_t i = 0; i < points.size(); ++i)
+        {
+            if(point_ground_valid[i] == 0)
+            {
+                continue;
+            }
+            const double height = point_relative_heights[i];
+
+            if(height >= 0.15 && height <= 0.50)
+            {
+                roof_candidate_points.push_back(points[i]);
+            }
+        }
+
         for (const auto & cell : terrain_cells)
         {
             const int grid_x = static_cast<int>(std::floor(cell.x / cell_size_));
