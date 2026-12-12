@@ -44,6 +44,9 @@ struct TerrainCell
     double y = 0.0;
     double z = 0.0;
 
+    double ground_height = 0.0;
+    bool ground_valid = false;
+
     double lambda1 = 0.0;
     double lambda2 = 0.0;
     double lambda3 = 0.0;
@@ -139,6 +142,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         tf_listener_(tf_buffer_)
       {
         pointcloud_topic_ = this->declare_parameter<std::string>("pointcloud_topic","/livox/lidar");
+        filtered_pointcloud_topic_ = this->declare_parameter<std::string>("filtered_pointcloud_topic", "/terrain_filtered_points");
 
         target_frame_ = this->declare_parameter<std::string>("target_frame","odom");
         //base_frame_ = this->declare_parameter<std::string>("base_frame","base_link_fake");
@@ -172,6 +176,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             std::bind(&TerrainAnalyzerNode::pointCloudCallback,this,std::placeholders::_1)
         );
         terrain_pub_= this->create_publisher<terrain_analyzer::msg::TerrainAnalysis>("/terrain_analysis",10);
+        filtered_pointcloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(filtered_pointcloud_topic_, rclcpp::SensorDataQoS());
         marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/terrain_markers",10);
         costmap_pub_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>("/terrain_costmap",10);
         slope_regions_pub_ = this->create_publisher<terrain_analyzer::msg::SlopeRegions>("/slope_regions", 10);
@@ -319,6 +324,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
             terrain_msg.slope.push_back(cell.slope);
 
             terrain_msg.mean_height.push_back(cell.z);
+            terrain_msg.ground_height.push_back(cell.ground_height);
+            terrain_msg.ground_valid.push_back(cell.ground_valid);
             terrain_msg.height_std.push_back(cell.height_std);
 
             terrain_msg.residual_mean.push_back(cell.residual_mean);
@@ -507,6 +514,24 @@ class TerrainAnalyzerNode : public rclcpp::Node
         fused.y = new_cell.y;
         fused.z = (1.0 - alpha) * old_cell.z + alpha * new_cell.z;
 
+        if(new_cell.ground_valid)
+        {
+            if(old_cell.ground_valid)
+            {
+                fused.ground_height = (1.0 - alpha) * old_cell.ground_height + alpha * new_cell.ground_height;
+            }
+            else
+            {
+                fused.ground_height = new_cell.ground_height;
+            }
+            fused.ground_valid = true;
+        }
+        else
+        {
+            fused.ground_height = old_cell.ground_height;
+            fused.ground_valid = old_cell.ground_valid;
+        }
+
         fused.lambda1 = (1.0 - alpha) * old_cell.lambda1 + alpha * new_cell.lambda1;
         fused.lambda2 = (1.0 - alpha) * old_cell.lambda2 + alpha * new_cell.lambda2;
         fused.lambda3 = (1.0 - alpha) * old_cell.lambda3 + alpha * new_cell.lambda3;
@@ -561,6 +586,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
       )
       {
        std::vector<Eigen::Vector3d> points;
+       std::vector<Eigen::Vector3d> filtered_points;
+
         //查询 livox_frame->odom
         geometry_msgs::msg::TransformStamped transform;
         try
@@ -675,6 +702,16 @@ class TerrainAnalyzerNode : public rclcpp::Node
             grids[index].push_back(point);
         }
 
+        std::vector<GridIndex> point_grid_indices;
+        point_grid_indices.reserve(points.size());
+        for(const auto & point : points)
+        {
+            const int grid_x = static_cast<int>(std::floor(point.x() / cell_size_));
+            const int grid_y = static_cast<int>(std::floor(point.y() / cell_size_));
+
+            point_grid_indices.push_back(GridIndex{grid_x, grid_y});
+        }
+
 
         std::vector<TerrainCell> terrain_cells;
         int flat_count = 0;
@@ -697,7 +734,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 continue;
             }
 
-            const auto grid_result = analyzer_.analyze(grid_points);
+            const auto grid_result = analyzer_.analyze(grid_points, center_x, center_y);
             if (!grid_result.valid)
             {
                 continue;
@@ -710,6 +747,9 @@ class TerrainAnalyzerNode : public rclcpp::Node
             cell.x = center_x;
             cell.y = center_y;
             cell.z = center_z;
+
+            cell.ground_height = grid_result.ground_height;
+            cell.ground_valid = grid_result.ground_valid;
 
             cell.lambda1 = grid_result.lambda1;
             cell.lambda2 = grid_result.lambda2;
@@ -780,6 +820,27 @@ class TerrainAnalyzerNode : public rclcpp::Node
             terrain_cells.push_back(cell);
 
             RCLCPP_INFO_THROTTLE(this->get_logger(),*this->get_clock(),1000,"grid=(%d,%d) | " "center=(%.2f,%.2f,%.2f) | " "type=%s | " "points=%zu | " "slope=%.2f deg | " "normal=(%.3f,%.3f,%.3f) | " "planarity=%.3f | " "scattering=%.3f | " "lambda=[%.5f, %.5f, %.5f] | " "height_std=%.5f | " "confidence=%.3f | " "traversability=%.3f",index.x,index.y,cell.x,cell.y,cell.z,terrainTypeToString(cell.terrain_type),grid_points.size(),cell.slope * 180.0 / M_PI,cell.normal.x(),cell.normal.y(),cell.normal.z(),cell.planarity,cell.scattering,cell.lambda1,cell.lambda2,cell.lambda3,cell.height_std,cell.confidence,cell.traversability);
+        }
+
+        std::unordered_map<GridIndex, std::pair<double, bool>, GridIndexHash> current_ground_map;
+
+        for(const auto & cell : terrain_cells)
+        {
+            int grid_x = static_cast<int>(std::floor(cell.x / cell_size_));
+            int grid_y = static_cast<int>(std::floor(cell.y / cell_size_));
+
+            GridIndex index{grid_x, grid_y};
+            current_ground_map[index] = {cell.ground_height, cell.ground_valid};
+        }
+
+        std::vector<double> point_relative_heights(points.size(), 0.0);
+        for(std::size_t i = 0; i< points.size(); ++i)
+        {
+            if(point_ground_valid[i] == 0) 
+            {
+                continue;
+            }
+            point_relative_heights[i] = points[i].z() - point_ground_heights[i];
         }
 
         for (const auto & cell : terrain_cells)
@@ -1062,6 +1123,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
       tf2_ros::TransformListener tf_listener_;
 
       std::string pointcloud_topic_;
+      std::string filtered_pointcloud_topic_;
 
       std::string target_frame_;
       std::string base_frame_;
@@ -1081,6 +1143,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
       rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr subscription_;
       rclcpp::Publisher<terrain_analyzer::msg::TerrainAnalysis>::SharedPtr terrain_pub_;
+      rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr filtered_pointcloud_pub_;
       rclcpp::Publisher<terrain_analyzer::msg::SlopeRegions>::SharedPtr slope_regions_pub_;
       rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
       rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr costmap_pub_;

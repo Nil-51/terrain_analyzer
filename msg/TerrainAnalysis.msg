@@ -19,6 +19,8 @@ float64[] normal_z
 float64[] slope
 
 float64[] mean_height
+float64[] ground_height
+bool[] ground_valid
 float64[] height_std
 
 float64[] residual_mean
