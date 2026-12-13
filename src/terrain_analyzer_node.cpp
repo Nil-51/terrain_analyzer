@@ -1005,6 +1005,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             double plane_rmse = 0.0;
 
             std::size_t cell_count = 0;
+            std::vector<GridIndex> grid_indices;  
         };
 
         std::vector<RoofComponentInfo> roof_component_infos;
@@ -1120,7 +1121,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             info.plane_rmse = std::sqrt(squared_error_sum / static_cast<double>(component_points.size()));
 
-            // 计算顶部区域 XY 栅格中心的协方差
+            //计算顶部区域 XY 栅格中心的协方差
             Eigen::Vector2d grid_centroid = Eigen::Vector2d::Zero();
             for(const auto & index : component)
             {
@@ -1179,8 +1180,9 @@ class TerrainAnalyzerNode : public rclcpp::Node
             info.principal_width = max_v - min_v + 2.0 * half_extent;
 
             info.cell_count = component.size();
+            info.grid_indices = component;
 
-            // 隧道顶部挡板的几何尺寸初筛
+            //隧道顶部挡板的几何尺寸初筛
             if(info.principal_length < 0.5 || info.principal_length > 1.2 || info.principal_width < 0.5 || info.principal_width > 1.0 || info.area < 0.20 || info.area > 1.10)
                {
                 continue;
@@ -1201,6 +1203,65 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             roof_component_infos.push_back(info);
         }
+
+        std::unordered_set<GridIndex, GridIndexHash> confirmed_roof_cells;
+        for(const auto & info : roof_component_infos)
+        {
+            for(const auto & index : info.grid_indices)
+            {
+                confirmed_roof_cells.insert(index);
+            }
+        }
+
+        filtered_points.reserve(points.size());
+        for(std::size_t i = 0; i < points.size(); ++i)
+        {
+            bool is_roof_point = false;
+            if(point_ground_valid[i] != 0)
+            {
+                const double height = point_relative_heights[i];
+                if(height >= 0.15 && height <= 0.50)
+                {
+                    const int roof_grid_x = static_cast<int>(std::floor(points[i].x() / roof_cell_size));
+                    const int roof_grid_y = static_cast<int>(std::floor(points[i].y() / roof_cell_size));
+                    const GridIndex roof_index{roof_grid_x, roof_grid_y};
+                    
+                    if(confirmed_roof_cells.find(roof_index) != confirmed_roof_cells.end())
+                    {
+                        is_roof_point = true;
+                    }
+                }
+            }
+            if(!is_roof_point)
+            {
+                filtered_points.push_back(points[i]);
+            }
+        }
+
+        sensor_msgs::msg::PointCloud2 filtered_msg;
+
+        filtered_msg.header.stamp = msg->header.stamp;
+        filtered_msg.header.frame_id = target_frame_;
+
+        sensor_msgs::PointCloud2Modifier modifier(filtered_msg);
+        modifier.setPointCloud2FieldsByString(1, "xyz");
+        modifier.resize(filtered_points.size());
+
+        sensor_msgs::PointCloud2Iterator<float> iter_x(filtered_msg, "x");
+        sensor_msgs::PointCloud2Iterator<float> iter_y(filtered_msg, "y");
+        sensor_msgs::PointCloud2Iterator<float> iter_z(filtered_msg, "z");
+
+        for(const auto & point : filtered_points)
+        {
+            *iter_x = static_cast<float>(point.x());
+            *iter_y = static_cast<float>(point.y());
+            *iter_z = static_cast<float>(point.z());
+
+            ++iter_x;
+            ++iter_y;
+            ++iter_z;
+        }
+        filtered_pointcloud_pub_->publish(filtered_msg);
 
         for (const auto & cell : terrain_cells)
         {
