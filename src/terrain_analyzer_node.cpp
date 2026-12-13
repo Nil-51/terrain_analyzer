@@ -159,6 +159,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         turn_trigger_distance_ = this->declare_parameter<double>("turn_trigger_distance", 0.8);
         tunnel_exit_pass_distance_ = this->declare_parameter<double>("tunnel_exit_pass_distance", 0.3);
         tunnel_confirm_required_ = this->declare_parameter<int>("tunnel_confirm_required", 5);
+        tunnel_lost_required_ = this->declare_parameter<int>("tunnel_lost_required", 10);
         tunnel_exit_confirm_required_ = this->declare_parameter<int>("tunnel_exit_confirm_required", 5);
         map_radius_ = this->declare_parameter<double>("map_radius", 5.0);
         cell_timeout_ = this->declare_parameter<double>("cell_timeout", 2.0);
@@ -1045,6 +1046,9 @@ class TerrainAnalyzerNode : public rclcpp::Node
             double entry_y = 0.0;
             double entry_distance = 0.0;
 
+            double exit_x = 0.0;
+            double exit_y = 0.0;
+
             bool is_in_front = false;
 
             //左右侧壁与顶部区域的最近距离
@@ -1261,19 +1265,35 @@ class TerrainAnalyzerNode : public rclcpp::Node
             const Eigen::Vector2d robot_position(robot_x, robot_y);
 
             //沿隧道纵向，取靠近机器人的一端作为入口
-            const Eigen::Vector2d entry_position = tunnel_center - tunnel_direction * (info.principal_length * 0.5);
+            const Eigen::Vector2d tunnel_center = grid_centroid;
+            const Eigen::Vector2d robot_position(robot_x, robot_y); 
 
+            double min_longitudinal = std::numeric_limits<double>::max();
+            double max_longitudinal = std::numeric_limits<double>::lowest();
 
-            const Eigen::Vector2d center_to_robot = tunnel_center - robot_position;
+            for (const auto & index : component)
+            {
+                const Eigen::Vector2d grid_center((index.x + 0.5) * roof_cell_size, (index.y + 0.5) * roof_cell_size);
+                const double longitudinal = (grid_center - grid_centroid).dot(tunnel_direction);
+
+                min_longitudinal = std::min(min_longitudinal, longitudinal);
+                max_longitudinal = std::max(max_longitudinal, longitudinal);
+            }
+            const double half_extent =  roof_cell_size * 0.5 * (std::abs(tunnel_direction.x()) + std::abs(tunnel_direction.y()));
+
+            const Eigen::Vector2d entry_position = tunnel_center + tunnel_direction * (min_longitudinal - half_extent);
+            const Eigen::Vector2d exit_position = tunnel_center + tunnel_direction * (max_longitudinal + half_extent);
 
             const Eigen::Vector2d robot_to_entry = entry_position - robot_position;
             info.is_in_front = robot_to_entry.dot(robot_forward) > 0.0 && direction_alignment >= std::cos(30.0 * M_PI / 180.0);
 
             info.entry_x = entry_position.x();
             info.entry_y = entry_position.y();
-         
-            //计算机器人沿当前前进方向到隧道入口的距离
-            info.entry_distance = (entry_position - robot_position).dot(robot_forward);
+
+            info.exit_x = exit_position.x();
+            info.exit_y = exit_position.y();
+
+            info.entry_distance = robot_to_entry.dot(robot_forward);
 
             info.cell_count = component.size();
             info.grid_indices = component;
@@ -1440,6 +1460,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             tunnel_confirmed_ = false;
             tunnel_confirm_count_ = 0;
+            tunnel_lost_count_ = 0;
 
             last_tunnel_entry_valid_ = false;
 
@@ -1448,16 +1469,18 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
         if (nearest_tunnel != nullptr && nearest_tunnel->is_in_front)
         {
+            tunnel_lost_count_ = 0;
+
             if (last_tunnel_entry_valid_)
             {
-                double dx = nearest_tunnel->entry_x - last_tunnel_entry_x_;
-                double dy = nearest_tunnel->entry_y - last_tunnel_entry_y_;
-
-                double position_diff = std::sqrt(dx * dx + dy * dy);
+                const double dx = nearest_tunnel->entry_x - last_tunnel_entry_x_;
+                const double dy = nearest_tunnel->entry_y - last_tunnel_entry_y_;
+ 
+                const double position_diff = std::hypot(dx, dy);
 
                 if (position_diff <= tunnel_position_tolerance_)
                 {
-                    tunnel_confirm_count_++;
+                    ++tunnel_confirm_count_;
                 }
                 else
                 {
@@ -1469,6 +1492,27 @@ class TerrainAnalyzerNode : public rclcpp::Node
             {
                 tunnel_confirm_count_ = 1;
             }
+
+            last_tunnel_entry_x_ = nearest_tunnel->entry_x;
+            last_tunnel_entry_y_ = nearest_tunnel->entry_y;
+            last_tunnel_entry_valid_ = true;
+
+            if (tunnel_confirm_count_ >= tunnel_confirm_required_)
+            {
+                tunnel_confirmed_ = true;
+            }
+        }
+        else
+        {
+            ++tunnel_lost_count_;
+
+            if (tunnel_lost_count_ >= tunnel_lost_required_)
+            {
+                tunnel_confirm_count_ = 0;
+                tunnel_confirmed_ = false;
+                last_tunnel_entry_valid_ = false;
+            }
+        }
 
             //保存本帧入口位置
             last_tunnel_entry_x_ = nearest_tunnel->entry_x;
@@ -1490,8 +1534,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
         //保存已经确认的隧道出口位置
         if (tunnel_confirmed_ && nearest_tunnel != nullptr && !tunnel_exit_valid_)
         {
-            tunnel_exit_x_ = nearest_tunnel->entry_x + nearest_tunnel->direction_x * nearest_tunnel->principal_length;
-            tunnel_exit_y_ = nearest_tunnel->entry_y + nearest_tunnel->direction_y * nearest_tunnel->principal_length;
+            tunnel_exit_x_ = nearest_tunnel->exit_x;
+            tunnel_exit_y_ = nearest_tunnel->exit_y;
 
             tunnel_exit_direction_x_ = nearest_tunnel->direction_x;
             tunnel_exit_direction_y_ = nearest_tunnel->direction_y;
@@ -1965,6 +2009,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
       int tunnel_confirm_count_ = 0;    //隧道连续帧确认
       int tunnel_confirm_required_ = 5;  //连续确认所需帧数
+
+      int tunnel_lost_count_ = 0;
+      int tunnel_lost_required_ = 10;
+
       bool tunnel_confirmed_ = false;   //隧道是否已经确认
 
       // 上一帧检测到的隧道入口位置
