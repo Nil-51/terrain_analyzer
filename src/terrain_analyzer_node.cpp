@@ -1180,6 +1180,25 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             info.cell_count = component.size();
 
+            // 隧道顶部挡板的几何尺寸初筛
+            if(info.principal_length < 0.5 || info.principal_length > 1.2 || info.principal_width < 0.5 || info.principal_width > 1.0 || info.area < 0.20 || info.area > 1.10)
+               {
+                continue;
+               }
+
+               if(info.plane_rmse > 0.025)
+               {
+                continue;
+               }
+               if(info.normal.z() < 0.5)
+               {
+                continue;
+               }
+               if(info.z_range > 0.12)
+               {
+                continue;
+               }
+
             roof_component_infos.push_back(info);
         }
 
