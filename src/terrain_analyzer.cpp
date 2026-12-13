@@ -294,6 +294,36 @@ namespace terrain_analyzer
             return false;
         }
 
+        //检查地面候选点在XY平面上的空间分布
+        Eigen::Vector2d xy_centroid = Eigen::Vector2d::Zero();
+        for(std::size_t i = 0; i < candidate_count; ++i)
+        {
+            xy_centroid.x() += sorted_points[i].x();
+            xy_centroid.y() += sorted_points[i].y();
+        }
+        xy_centroid /= static_cast<double>(candidate_count);
+
+        Eigen::Matrix2d xy_covariance = Eigen::Matrix2d::Zero();
+        for(std::size_t i = 0; i < candidate_count; ++i)
+        {
+            const Eigen::Vector2d diff(sorted_points[i].x() - xy_centroid.x(), sorted_points[i].y() - xy_centroid.y());
+
+            xy_covariance += diff * diff.transpose();
+        }
+        xy_covariance /= static_cast<double>(candidate_count);
+
+        const double center_distance = std::hypot(xy_centroid.x() - grid_center_x, xy_centroid.y() - grid_center_y);
+        if(center_distance > 0.20)
+        {
+            return false;
+        }
+
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> xy_solver(xy_covariance);
+        if(xy_solver.info() != Eigen::Success || !xy_solver.eigenvalues().allFinite() || xy_solver.eigenvalues()(0) < 0.0025)
+        {
+            return false;
+        }
+
         Eigen::MatrixXd A(candidate_count, 3);
         Eigen::VectorXd B(candidate_count);
 
@@ -325,13 +355,21 @@ namespace terrain_analyzer
         }
 
         double squared_error = 0.0;
+        double max_error = 0.0;
+
         for(std::size_t i = 0; i < candidate_count; ++i)
         {
             const auto & point = sorted_points[i];
             const double predicted_z = a * point.x() + b * point.y() + c;
-            const double error = point.z() - predicted_z;
+            const double error = std::abs(point.z() - predicted_z);
 
             squared_error += error * error;
+            max_error = std::max(max_error, error);
+        }
+
+        if(max_error > 0.10)
+        {
+            return false;
         }
  
         const double rmse = std::sqrt(squared_error / static_cast<double>(candidate_count));
@@ -341,7 +379,25 @@ namespace terrain_analyzer
         }
 
         ground_height = a * grid_center_x + b * grid_center_y + c;
-        return std::isfinite(ground_height);
+        if(!std::isfinite(ground_height))
+        {
+            return false;
+        }
+        //计算候选地面点的平均高度
+        double mean_candidate_z = 0.0;
+        for(std::size_t i = 0; i < candidate_count; ++i)
+        {
+            mean_candidate_z += sorted_points[i].z();
+        }
+        mean_candidate_z /= static_cast<double>(candidate_count);
+
+        //防止栅格中心地面高度偏离候选点过远
+        if(std::abs(ground_height - mean_candidate_z) > 0.20)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     //平面残差Gaussian
