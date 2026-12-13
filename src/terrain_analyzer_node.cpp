@@ -989,6 +989,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
             double height = 0.0;
             double area = 0.0;
 
+            double principal_length = 0.0;
+            double principal_width = 0.0;
+            double orientation = 0.0;
+
             double center_x = 0.0;
             double center_y = 0.0;
 
@@ -1115,6 +1119,64 @@ class TerrainAnalyzerNode : public rclcpp::Node
             }
 
             info.plane_rmse = std::sqrt(squared_error_sum / static_cast<double>(component_points.size()));
+
+            // 计算顶部区域 XY 栅格中心的协方差
+            Eigen::Vector2d grid_centroid = Eigen::Vector2d::Zero();
+            for(const auto & index : component)
+            {
+                grid_centroid.x() += (index.x + 0.5) * roof_cell_size;
+                grid_centroid.y() += (index.y + 0.5) * roof_cell_size;
+            }
+            grid_centroid /= static_cast<double>(component.size());
+
+            Eigen::Matrix2d covariance_xy = Eigen::Matrix2d::Zero();
+            for(const auto & index : component)
+            {
+                Eigen::Vector2d grid_center((index.x + 0.5) * roof_cell_size, (index.y + 0.5) * roof_cell_size);
+                Eigen::Vector2d centered = grid_center - grid_centroid;
+                covariance_xy +=centered * centered.transpose();
+            }
+            covariance_xy /= static_cast<double>(component.size());
+
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> xy_solver(covariance_xy);
+            if(xy_solver.info() != Eigen::Success)
+            {
+                continue;
+            }
+
+            Eigen::Vector2d principal_direction = xy_solver.eigenvectors().col(1);
+            info.orientation = std::atan2(principal_direction.y(), principal_direction.x());
+
+            const double cos_theta = std::cos(info.orientation);
+            const double sin_theta = std::sin(info.orientation);
+
+            double min_u = std::numeric_limits<double>::max();
+            double max_u = std::numeric_limits<double>::lowest();
+            double min_v = std::numeric_limits<double>::max();
+            double max_v = std::numeric_limits<double>::lowest();
+
+            for(const auto & index : component)
+            {
+                const double x = (index.x + 0.5) * roof_cell_size;
+                const double y = (index.y + 0.5) * roof_cell_size;
+
+                const double dx = x - grid_centroid.x();
+                const double dy = y - grid_centroid.y();
+                
+                const double u = dx * cos_theta + dy * sin_theta;
+                const double v = -dx * sin_theta + dy * cos_theta;
+
+                min_u = std::min(min_u, u);
+                max_u = std::max(max_u, u);
+
+                min_v = std::min(min_v, v);
+                max_v = std::max(max_v, v);
+            }
+
+            const double half_extent = roof_cell_size * 0.5 * (std::abs(cos_theta) + std::abs(sin_theta));
+
+            info.principal_length = max_u - min_u + 2.0 * half_extent;
+            info.principal_width = max_v - min_v + 2.0 * half_extent;
 
             info.cell_count = component.size();
 
