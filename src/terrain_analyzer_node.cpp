@@ -1235,13 +1235,13 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 {
                     continue;
                 }
-                const double wall_relative_height = cell.ground_a * cell.x + cell.ground_b * cell.y + cell.ground_c;
+                const double wall_ground_height = cell.ground_a * cell.x + cell.ground_b * cell.y + cell.ground_c;
                 if(!std::isfinite(wall_ground_height))
                 {
                     continue;
                 }
                 const double wall_relative_height = cell.z - wall_ground_height;
-                
+
                 if(wall_relative_height < 0.03 || wall_relative_height > 0.45)
                 {
                     continue;
@@ -1324,10 +1324,6 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 continue;
                }
                if(info.normal.z() < 0.5)
-               {
-                continue;
-               }
-               if(info.z_range > 0.12)
                {
                 continue;
                }
