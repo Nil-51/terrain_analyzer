@@ -886,9 +886,9 @@ class TerrainAnalyzerNode : public rclcpp::Node
             
             const auto & plane = it->second;
 
-            point_ground_heights[i] = plane.a * points[i].x() + plane.b * points[i].y() + plane.c;
+            const double ground_height = plane.a * points[i].x() + plane.b * points[i].y() + plane.c;
 
-            if(!std::isfinite(point_ground_heights[i]))
+            if(!std::isfinite(ground_height))
             {
                 continue;
             }
@@ -897,19 +897,28 @@ class TerrainAnalyzerNode : public rclcpp::Node
         }
 
         std::vector<double> point_relative_heights(points.size(), 0.0);
-        for(std::size_t i = 0; i< points.size(); ++i)
+        std::vector<uint8_t> point_relative_valid(points.size(), 0);
+
+        for(std::size_t i = 0; i < points.size(); ++i)
         {
             if(point_ground_valid[i] == 0) 
             {
                 continue;
             }
-            point_relative_heights[i] = points[i].z() - point_ground_heights[i];
+            const double relative_height = points[i].z() - point_ground_heights[i];
+            if(!std::isfinite(relative_height))
+            {
+                continue;
+            }
+
+            point_relative_heights[i] = relative_height;
+            point_relative_valid[i] = 1;
         }
 
         std::vector<Eigen::Vector3d> roof_candidate_points;
         for(std::size_t i = 0; i < points.size(); ++i)
         {
-            if(point_ground_valid[i] == 0)
+            if(point_relative_valid[i] == 0)
             {
                 continue;
             }
@@ -1264,7 +1273,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         for(std::size_t i = 0; i < points.size(); ++i)
         {
             bool is_roof_point = false;
-            if(point_ground_valid[i] != 0)
+            if(point_relative_valid[i] != 0)
             {
                 const double height = point_relative_heights[i];
                 if(height >= 0.15 && height <= 0.50)
