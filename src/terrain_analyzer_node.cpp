@@ -29,6 +29,7 @@
 #include<tf2/exceptions.h>
 
 #include<geometry_msgs/msg/transform_stamped.hpp>
+#include "terrain_analyzer/msg/tunnel_status.hpp"
 
 struct GridIndex
 {
@@ -155,8 +156,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
         
         min_points_ = this->declare_parameter<int>("min_points", 30);
         cell_size_ = this->declare_parameter<double>("cell_size", 0.5);
+        turn_trigger_distance_ = this->declare_parameter<double>("turn_trigger_distance", 0.8);
         map_radius_ = this->declare_parameter<double>("map_radius", 5.0);
         cell_timeout_ = this->declare_parameter<double>("cell_timeout", 2.0);
+        slope_ground_filter_height_ = this->declare_parameter<double>("slope_ground_filter_height", 0.08);
 
         if(min_points_ < 3)
         {
@@ -185,6 +188,8 @@ class TerrainAnalyzerNode : public rclcpp::Node
         marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/terrain_markers",10);
         costmap_pub_ = this->create_publisher<nav_msgs::msg::OccupancyGrid>("/terrain_costmap",10);
         slope_regions_pub_ = this->create_publisher<terrain_analyzer::msg::SlopeRegions>("/slope_regions", 10);
+        tunnel_status_pub_ = this->create_publisher<terrain_analyzer::msg::TunnelStatus>("/tunnel_status", 10);
+
         timer_ = this->create_wall_timer(std::chrono::milliseconds(200),std::bind(&TerrainAnalyzerNode::cleanupTimerCallback,this));
 
         RCLCPP_INFO(this->get_logger(),"Terrain Analyzer started.");
@@ -653,6 +658,9 @@ class TerrainAnalyzerNode : public rclcpp::Node
         const double robot_x = base_transform.transform.translation.x;
         const double robot_y = base_transform.transform.translation.y;
 
+        const auto & q = base_transform.transform.rotation;
+        const double robot_yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+
         last_robot_x_ = robot_x;
         last_robot_y_ = robot_y;
         have_robot_pose_ = true;
@@ -1027,6 +1035,15 @@ class TerrainAnalyzerNode : public rclcpp::Node
             double center_x = 0.0;
             double center_y = 0.0;
 
+            double direction_x = 0.0;
+            double direction_y = 0.0;
+
+            double entry_x = 0.0;
+            double entry_y = 0.0;
+            double entry_distance = 0.0;
+
+            bool is_in_front = false;
+
             //左右侧壁与顶部区域的最近距离
             double left_wall_distance = std::numeric_limits<double>::max();
             double right_wall_distance = std::numeric_limits<double>::max();
@@ -1220,6 +1237,41 @@ class TerrainAnalyzerNode : public rclcpp::Node
             info.principal_length = max_u - min_u + 2.0 * half_extent;
             info.principal_width = max_v - min_v + 2.0 * half_extent;
 
+            //PCA得到的隧道纵向方向，方向正负存在二义性
+            Eigen::Vector2d tunnel_direction(std::cos(info.orientation), std::sin(info.orientation));
+            //机器人当前前进方向
+            Eigen::Vector2d robot_forward(std::cos(robot_yaw), std::sin(robot_yaw));
+
+            //统一隧道方向，使其尽可能指向机器人前方
+            double direction_alignment = tunnel_direction.dot(robot_forward);
+            if(direction_alignment < 0.0)
+            {
+                tunnel_direction = -tunnel_direction;
+                direction_alignment = -direction_alignment;
+            }
+
+            info.direction_x = tunnel_direction.x();
+            info.direction_y = tunnel_direction.y();
+
+            //判断隧道是否位于机器人前方，且方向与机器人前进方向基本一致
+            const Eigen::Vector2d tunnel_center = grid_centroid;
+            const Eigen::Vector2d robot_position(robot_x, robot_y);
+
+            //沿隧道纵向，取靠近机器人的一端作为入口
+            const Eigen::Vector2d entry_position = tunnel_center - tunnel_direction * (info.principal_length * 0.5);
+
+
+            const Eigen::Vector2d center_to_robot = tunnel_center - robot_position;
+
+            const Eigen::Vector2d robot_to_entry = entry_position - robot_position;
+            info.is_in_front = robot_to_entry.dot(robot_forward) > 0.0 && direction_alignment >= std::cos(30.0 * M_PI / 180.0);
+
+            info.entry_x = entry_position.x();
+            info.entry_y = entry_position.y();
+         
+            //计算机器人沿当前前进方向到隧道入口的距离
+            info.entry_distance = (entry_position - robot_position).dot(robot_forward);
+
             info.cell_count = component.size();
             info.grid_indices = component;
 
@@ -1351,6 +1403,145 @@ class TerrainAnalyzerNode : public rclcpp::Node
             roof_component_infos.push_back(info);
         }
 
+        //发布当前帧的隧道识别结果
+        terrain_analyzer::msg::TunnelStatus tunnel_msg;
+
+        tunnel_msg.header.stamp = msg->header.stamp;
+        tunnel_msg.header.frame_id = target_frame_;
+
+        tunnel_msg.tunnel_detected = false;
+        tunnel_msg.tunnel_in_front = false;
+
+        tunnel_msg.entry_x = 0.0;
+        tunnel_msg.entry_y = 0.0;
+        tunnel_msg.entry_distance = 0.0;
+
+        tunnel_msg.tunnel_length = 0.0;
+        tunnel_msg.tunnel_width = 0.0;
+
+        //从已通过几何筛选的隧道候选中，选择距离机器人最近的一个
+        const RoofComponentInfo * nearest_tunnel = nullptr;
+        for (const auto & info : roof_component_infos)
+        {
+            if (info.is_in_front && (!nearest_tunnel || info.entry_distance < nearest_tunnel->entry_distance))
+            {
+                nearest_tunnel = &info;
+            }
+        }
+
+        if (tunnel_exit_confirmed_ && nearest_tunnel != nullptr && nearest_tunnel->is_in_front && nearest_tunnel->entry_distance > turn_trigger_distance_)
+        {
+            tunnel_exit_valid_ = false;
+            tunnel_exit_confirmed_ = false;
+            tunnel_exit_confirm_count_ = 0;
+
+            tunnel_confirmed_ = false;
+            tunnel_confirm_count_ = 0;
+
+            last_tunnel_entry_valid_ = false;
+
+            RCLCPP_INFO(this->get_logger(), "New tunnel detected, reset tunnel state.");
+        }
+
+        if (nearest_tunnel != nullptr && nearest_tunnel->is_in_front)
+        {
+            if (last_tunnel_entry_valid_)
+            {
+                double dx = nearest_tunnel->entry_x - last_tunnel_entry_x_;
+                double dy = nearest_tunnel->entry_y - last_tunnel_entry_y_;
+
+                double position_diff = std::sqrt(dx * dx + dy * dy);
+
+                if (position_diff <= tunnel_position_tolerance_)
+                {
+                    tunnel_confirm_count_++;
+                }
+                else
+                {
+                    tunnel_confirm_count_ = 1;
+                    tunnel_confirmed_ = false;
+                }
+            }
+            else
+            {
+                tunnel_confirm_count_ = 1;
+            }
+
+            //保存本帧入口位置
+            last_tunnel_entry_x_ = nearest_tunnel->entry_x;
+            last_tunnel_entry_y_ = nearest_tunnel->entry_y;
+            last_tunnel_entry_valid_ = true;
+
+            if (tunnel_confirm_count_ >= tunnel_confirm_required_)
+            {
+                tunnel_confirmed_ = true;
+            }
+        }
+        else
+        {
+            tunnel_confirm_count_ = 0;
+            tunnel_confirmed_ = false;
+            last_tunnel_entry_valid_ = false;
+        }
+
+        //保存已经确认的隧道出口位置
+        if (tunnel_confirmed_ && nearest_tunnel != nullptr && !tunnel_exit_valid_)
+        {
+            tunnel_exit_x_ = nearest_tunnel->entry_x + nearest_tunnel->direction_x * nearest_tunnel->principal_length;
+            tunnel_exit_y_ = nearest_tunnel->entry_y + nearest_tunnel->direction_y * nearest_tunnel->principal_length;
+
+            tunnel_exit_direction_x_ = nearest_tunnel->direction_x;
+            tunnel_exit_direction_y_ = nearest_tunnel->direction_y;
+
+            tunnel_exit_valid_ = true;
+            RCLCPP_INFO(this->get_logger(), "record out position: x=%.3f, y=%.3f", tunnel_exit_x_, tunnel_exit_y_);
+        }
+
+        if (tunnel_exit_valid_ && !tunnel_exit_confirmed_)
+       {
+            Eigen::Vector2d robot_position(robot_x, robot_y);
+            Eigen::Vector2d exit_position(tunnel_exit_x_, tunnel_exit_y_);
+
+            Eigen::Vector2d exit_direction(tunnel_exit_direction_x_, tunnel_exit_direction_y_);
+            Eigen::Vector2d robot_to_exit = robot_position - exit_position;
+
+            double passed_distance = robot_to_exit.dot(exit_direction);
+
+            if (passed_distance > 0.3)
+            {
+                tunnel_exit_confirm_count_++;
+            }
+            else
+            {
+                tunnel_exit_confirm_count_ = 0;
+            }
+            if (tunnel_exit_confirm_count_ >= tunnel_exit_confirm_required_)
+            {
+                tunnel_exit_confirmed_ = true;
+                RCLCPP_INFO(this->get_logger(), "out tunnel and recover");
+            }
+
+       }
+
+        //填充当前帧最近隧道的信息
+        if (nearest_tunnel != nullptr)
+        {
+            tunnel_msg.tunnel_in_front = nearest_tunnel->is_in_front;
+
+            tunnel_msg.entry_x = nearest_tunnel->entry_x;
+            tunnel_msg.entry_y = nearest_tunnel->entry_y;
+            tunnel_msg.entry_distance = nearest_tunnel->entry_distance;
+
+            tunnel_msg.tunnel_length = nearest_tunnel->principal_length;
+            tunnel_msg.tunnel_width = nearest_tunnel->principal_width;
+        }
+
+        //只有连续确认后才发布隧道已确认
+        tunnel_msg.tunnel_detected = tunnel_confirmed_;
+        tunnel_msg.tunnel_exited = tunnel_exit_confirmed_;
+        tunnel_msg.can_turn = tunnel_confirmed_ && !tunnel_exit_confirmed_ && nearest_tunnel != nullptr && nearest_tunnel->is_in_front && nearest_tunnel->entry_distance > 0.0 && nearest_tunnel->entry_distance <= turn_trigger_distance_;
+        tunnel_status_pub_->publish(tunnel_msg);
+
         std::unordered_set<GridIndex, GridIndexHash> confirmed_roof_cells;
         for(const auto & info : roof_component_infos)
         {
@@ -1360,10 +1551,29 @@ class TerrainAnalyzerNode : public rclcpp::Node
             }
         }
 
+        std::unordered_set<GridIndex, GridIndexHash> slope_cells;
+        for(const auto & cell : terrain_cells)
+        {
+            if(!cell.valid || !cell.ground_valid)
+            {
+                continue;
+            }
+            if(cell.terrain_type != 2)
+            {
+                continue;
+            }
+            const int grid_x = static_cast<int>(std::floor(cell.x / cell_size_));
+            const int grid_y = static_cast<int>(std::floor(cell.y / cell_size_));
+
+            slope_cells.insert(GridIndex{grid_x, grid_y});
+        }
+
         filtered_points.reserve(points.size());
         for(std::size_t i = 0; i < points.size(); ++i)
         {
             bool is_roof_point = false;
+            bool is_slope_ground_point = false;
+
             if(point_relative_valid[i] != 0)
             {
                 const double height = point_relative_heights[i];
@@ -1379,7 +1589,18 @@ class TerrainAnalyzerNode : public rclcpp::Node
                     }
                 }
             }
-            if(!is_roof_point)
+            if(!is_roof_point && point_ground_valid[i] != 0)
+            {
+                if(slope_cells.find(point_grid_indices[i]) != slope_cells.end())
+                {
+                    const double height = point_relative_heights[i];
+                    if(std::abs(height) <= slope_ground_filter_height_)
+                    {
+                        is_slope_ground_point = true;
+                    }
+                }
+            }
+            if(!is_roof_point && !is_slope_ground_point)
             {
                 filtered_points.push_back(points[i]);
             }
@@ -1699,6 +1920,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
       double cell_size_;
       double map_radius_;
       double cell_timeout_;
+      double slope_ground_filter_height_;
 
       double last_robot_x_ = 0.0;
       double last_robot_y_ = 0.0;
@@ -1712,6 +1934,39 @@ class TerrainAnalyzerNode : public rclcpp::Node
       rclcpp::Publisher<terrain_analyzer::msg::TerrainAnalysis>::SharedPtr terrain_pub_;
       rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr filtered_pointcloud_pub_;
       rclcpp::Publisher<terrain_analyzer::msg::SlopeRegions>::SharedPtr slope_regions_pub_;
+
+      rclcpp::Publisher<terrain_analyzer::msg::TunnelStatus>::SharedPtr tunnel_status_pub_;
+       
+      //隧道折头触发距离（米）
+      double turn_trigger_distance_ = 0.8;
+
+      //隧道出口位置（odom坐标系）
+      double tunnel_exit_x_ = 0.0;
+      double tunnel_exit_y_ = 0.0;
+
+      double tunnel_exit_direction_x_ = 0.0;
+      double tunnel_exit_direction_y_ = 0.0;
+
+      bool tunnel_exit_valid_ = false;
+
+      //隧道穿越连续确认
+      int tunnel_exit_confirm_count_ = 0;     
+      const int tunnel_exit_confirm_required_ = 5;
+
+      bool tunnel_exit_confirmed_ = false;  //是否已经确认穿过隧道
+
+      int tunnel_confirm_count_ = 0;    //隧道连续帧确认
+      const int tunnel_confirm_required_ = 5;  //连续确认所需帧数
+      bool tunnel_confirmed_ = false;   //隧道是否已经确认
+
+      // 上一帧检测到的隧道入口位置
+      double last_tunnel_entry_x_ = 0.0;
+      double last_tunnel_entry_y_ = 0.0;
+
+      bool last_tunnel_entry_valid_ = false;    //是否存在上一帧有效的隧道入口位置
+      const double tunnel_position_tolerance_ = 0.3;  //连续帧入口位置允许的最大偏差（m）
+
+
       rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
       rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr costmap_pub_;
       rclcpp::TimerBase::SharedPtr timer_;

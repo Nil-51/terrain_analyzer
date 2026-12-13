@@ -30,6 +30,7 @@ rosidl_generate_interfaces(
   ${PROJECT_NAME}
   "msg/TerrainAnalysis.msg"
   "msg/SlopeRegions.msg"
+  "msg/TunnelStatus.msg"
   DEPENDENCIES
   std_msgs
 )
