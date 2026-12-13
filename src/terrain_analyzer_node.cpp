@@ -9,6 +9,7 @@
 #include<visualization_msgs/msg/marker_array.hpp>
 
 #include<Eigen/Dense>
+#include<Eigen/Eigenvalues>
 
 #include<cmath>
 #include<limits>
@@ -873,6 +874,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
             }
         }
 
+        const std::size_t min_roof_component_cells = 20;
         const double roof_cell_size = 0.1;
 
         std::unordered_map<GridIndex, int, GridIndexHash> roof_grid_counts;
@@ -963,6 +965,160 @@ class TerrainAnalyzerNode : public rclcpp::Node
             }
 
             roof_components.push_back(component);
+        }
+
+        std::vector<std::vector<GridIndex>> large_roof_components;
+
+        for(const auto & component : roof_components)
+        {
+            if(component.size() < min_roof_component_cells)
+            {
+                continue;
+            }
+            large_roof_components.push_back(component);
+        }
+
+        struct RoofComponentInfo
+        {
+            double min_x = 0.0;
+            double max_x = 0.0;
+            double min_y = 0.0;
+            double max_y = 0.0;
+
+            double width = 0.0;
+            double height = 0.0;
+            double area = 0.0;
+
+            double center_x = 0.0;
+            double center_y = 0.0;
+
+            double min_z = std::numeric_limits<double>::max();
+            double max_z = std::numeric_limits<double>::lowest();
+            double mean_z = 0.0;
+            double z_range = 0.0;
+
+            Eigen::Vector3d normal = Eigen::Vector3d::Zero();
+            double plane_rmse = 0.0;
+
+            std::size_t cell_count = 0;
+        };
+
+        std::vector<RoofComponentInfo> roof_component_infos;
+        for(const auto & component : large_roof_components)
+        {
+            RoofComponentInfo info;
+
+            std::vector<Eigen::Vector3d> component_points;
+            component_points.reserve(roof_candidate_points.size());
+
+            int min_grid_x = std::numeric_limits<int>::max();
+            int max_grid_x = std::numeric_limits<int>::lowest();
+            int min_grid_y = std::numeric_limits<int>::max();
+            int max_grid_y = std::numeric_limits<int>::lowest();
+
+            std::unordered_set<GridIndex, GridIndexHash> component_indices;
+
+            for(const auto & index : component)
+            {
+                component_indices.insert(index);
+
+                min_grid_x = std::min(min_grid_x, index.x);
+                max_grid_x = std::max(max_grid_x, index.x);
+
+                min_grid_y = std::min(min_grid_y, index.y);
+                max_grid_y = std::max(max_grid_y, index.y);
+            }
+
+            double height_sum = 0.0;
+            std::size_t height_point_count = 0;
+
+            for(const auto & point : roof_candidate_points)
+            {
+                const int grid_x = static_cast<int>(std::floor(point.x() / roof_cell_size));
+                const int grid_y = static_cast<int>(std::floor(point.y() / roof_cell_size));
+
+                GridIndex index{grid_x, grid_y};
+                if(component_indices.find(index) == component_indices.end())
+                {
+                    continue;
+                }
+                component_points.push_back(point);
+
+                info.min_z = std::min(info.min_z, point.z());
+                info.max_z = std::max(info.max_z, point.z());
+
+                height_sum +=point.z();
+                ++height_point_count;
+            }
+
+            if(height_point_count == 0)
+            {
+                continue;
+            }
+
+            info.min_x = min_grid_x * roof_cell_size;
+            info.max_x = (max_grid_x + 1) * roof_cell_size;
+
+            info.min_y = min_grid_y * roof_cell_size;
+            info.max_y = (max_grid_y + 1) * roof_cell_size;
+
+            info.width = info.max_x - info.min_x;
+            info.height = info.max_y - info.min_y;
+
+            info.area = component.size() * roof_cell_size * roof_cell_size;
+
+            info.center_x = (info.min_x + info.max_x) * 0.5;
+            info.center_y = (info.min_y + info.max_y) * 0.5;
+
+            info.mean_z = height_sum / height_point_count;
+            info.z_range = info.max_z - info.min_z;
+
+            Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+            for(const auto & point : component_points)
+            {
+                centroid += point;
+            }
+            centroid /= static_cast<double>(component_points.size());
+
+            Eigen::Matrix3d covariance = Eigen::Matrix3d::Zero();
+            for(const auto & point : component_points)
+            {
+                const Eigen::Vector3d centered_point = point - centroid;
+                covariance += centered_point * centered_point.transpose();
+            }
+            covariance /= static_cast<double>(component_points.size());
+
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(covariance);
+            if(solver.info() != Eigen::Success)
+            {
+                continue;
+            }
+
+            Eigen::Vector3d normal = solver.eigenvectors().col(0);
+            if(normal.norm() < 1e-6)
+            {
+                continue;
+            }
+            normal.normalize();
+
+            if(normal.z() < 0.0)
+            {
+                normal = -normal;
+            }
+            info.normal = normal;
+
+            double squared_error_sum = 0.0;
+            for(const auto & point : component_points)
+            {
+                const double distance = normal.dot(point - centroid);
+                squared_error_sum += distance * distance;
+            }
+
+            info.plane_rmse = std::sqrt(squared_error_sum / static_cast<double>(component_points.size()));
+
+            info.cell_count = component.size();
+
+            roof_component_infos.push_back(info);
         }
 
         for (const auto & cell : terrain_cells)
