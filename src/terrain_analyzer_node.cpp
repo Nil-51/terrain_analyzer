@@ -944,32 +944,6 @@ class TerrainAnalyzerNode : public rclcpp::Node
             roof_grid_counts[index]++;
         }
 
-        std::unordered_map<GridIndex, int, GridIndexHash> roof_neighbor_counts;
-        for(const auto & item : roof_grid_counts)
-        {
-            const GridIndex & index = item.first;
-            int neighbor_count = 0;
-
-            for(int dx = -1; dx <= 1; ++dx)
-            {
-                for(int dy = -1; dy <= 1; ++dy)
-                {
-                    if(dx == 0 && dy == 0)
-                    {
-                        continue;
-                    }
-
-                    GridIndex neighbor{index.x + dx, index.y + dy};
-
-                    if(roof_grid_counts.find(neighbor) != roof_grid_counts.end())
-                    {
-                        neighbor_count++;
-                    }
-                }
-            }
-            roof_neighbor_counts[index] = neighbor_count;
-        }
-
         std::unordered_set<GridIndex, GridIndexHash> roof_visited;
         std::vector<std::vector<GridIndex>> roof_components;
 
@@ -1051,6 +1025,12 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             double center_x = 0.0;
             double center_y = 0.0;
+
+            double left_wall_distance = std::numeric_limits<double>::max();
+            double right_wall_distance = std::numeric_limits<double>::max();
+
+            bool left_wall_distance = false;
+            bool right_wall_distance = false;
 
             double min_z = std::numeric_limits<double>::max();
             double max_z = std::numeric_limits<double>::lowest();
@@ -1238,8 +1218,77 @@ class TerrainAnalyzerNode : public rclcpp::Node
             info.cell_count = component.size();
             info.grid_indices = component;
 
+            //检查顶部候选区域两侧是否存在近似垂直的侧壁
+            const double cos_theta = std::cos(info.orientation);
+            const double sin_theta = std::sin(info.orientation);
+
+            //顶部区域宽度方向的单位向量
+            const Eigen::Vector2d width_direction(-sin_theta, cos);
+            for(const suto & cell : terrain_cells)
+            {
+                if(!cell.valid || !cell.ground_vaild || cell.planarity < 0.5)
+                {
+                    continue;
+                }
+                const double wall_relative_height = cell.z - cell.ground_height;
+                if(wall_relative_height < 0.03 || wall_relative_height > 0.45)
+                {
+                    continue;
+                }
+                //侧壁法向量应接近顶部区域的宽度方向
+                const Eigen::Vector2d wall_normal(cell.normal.x(), cell.normal.y());
+
+                if(wall_normal.norm() < 1e-6 || std::abs(cell.normal.z()) > 0.5)
+                {
+                    continue;
+                }
+                
+                const double normal_alignment = std::abs(wall_normal.normalized().dot(width_direction));
+                if(normal_alignment < 0.7)
+                {
+                    continue;
+                }
+
+                const double dx = cell.x - info.center_x;
+                const double dy = cell.y - info.center_y;
+
+                //沿顶部区域长度方向的投影
+                const double longitudinal = dx * cos_theta + dy * sin_theta;
+                //沿顶部区域宽度方向的投影
+                const double lateral = dx * width_direction.x() + dy * width_direction.y();
+
+                if(std::abs(longitudinal) > info.principal_length * 0.5 + cell_size_)
+                {
+                    continue;
+                }
+
+                //计算左右两侧侧壁与顶部区域边缘的距离
+                const double wall_distance = std::abs(lateral) - info.principal_width * 0.5;
+                if(wall_distance < 0.0 || wall_distance > 0.75)
+                {
+                    continue;
+                }
+                if(lateral < 0.0)
+                {
+                    info.left_wall_distance = true;
+                    info.left_wall_distance = std::min(info.left_wall_distance, wall_distance);
+                }
+                else
+                {
+                    info.right_wall_distance = true;
+                    info.right_wall_distance = std::min(info.right_wall_distance, wall_distance);
+                }
+            }
+
             //隧道顶部挡板的几何尺寸初筛
             if(info.principal_length < 0.5 || info.principal_length > 1.2 || info.principal_width < 0.5 || info.principal_width > 1.0 || info.area < 0.20 || info.area > 1.10)
+               {
+                continue;
+               }
+
+               //检查顶部区域是否具有足够的长宽比例
+               const double aspect_ratio = info.principal_length / std::max(info.principal_width, 1e-6);
+               if(aspect_ratio < 1.2)
                {
                 continue;
                }
@@ -1257,6 +1306,17 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 continue;
                }
 
+               //顶部区域两侧必须同时存在侧壁候选
+               if(!info.left_wall_distance || !info.right_wall_distance)
+               {
+                continue;
+               }
+
+               //两侧侧壁距离必须符合隧道结构的合理范围
+               if(info.left_wall_distance > 0.75 || info.right_wall_distance > 0.75)
+               {
+                continue;
+               }
             roof_component_infos.push_back(info);
         }
 
