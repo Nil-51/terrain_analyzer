@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <random>
 
 namespace terrain_analyzer
 {
@@ -303,23 +304,101 @@ namespace terrain_analyzer
             return false;
         }
 
+        //RANSAC：从最低40%的候选点中筛选地面内点
+        std::vector<std::size_t> best_ground_inliers;
+
+        std::mt19937 random_generator(42);
+        std::uniform_int_distribution<std::size_t> random_index(0, candidate_count - 1);
+
+        constexpr int ransac_iterations = 100;
+        constexpr double inlier_threshold = 0.03;
+
+        for(int iteration = 0; iteration < ransac_iterations; ++iteration)
+        {
+            const std::size_t index1 = random_index(random_generator);
+            const std::size_t index2 = random_index(random_generator);
+            const std::size_t index3 = random_index(random_generator);
+
+            if(index1 == index2 || index1 == index3 || index2 == index3)
+            {
+                continue;
+            }
+
+            const auto & p1 = sorted_points[index1];
+            const auto & p2 = sorted_points[index2];
+            const auto & p3 = sorted_points[index3];
+
+            Eigen::Matrix3d sample_A;
+            sample_A << p1.x(), p1.y(), 1.0, p2.x(), p2.y(), 1.0, p3.x(), p3.y(), 1.0;
+
+            if(std::abs(sample_A.determinant()) < 1e-8)
+            {
+                continue;
+            }
+
+            Eigen::Vector3d sample_B(p1.z(), p2.z(), p3.z());
+            const Eigen::Vector3d sample_coefficients = sample_A.fullPivLu().solve(sample_B);
+
+            if(!sample_coefficients.allFinite())
+            {
+                continue;
+            }
+            const double a = sample_coefficients(0);
+            const double b = sample_coefficients(1);
+            const double c = sample_coefficients(2);
+
+            const double sample_slope = std::atan(std::sqrt(a * a + b * b));
+            if(!std::isfinite(sample_slope) || sample_slope > 35.0 * M_PI / 180.0)
+            {
+                continue;
+            }             
+
+            std::vector<std::size_t> current_inliers;
+            current_inliers.reserve(candidate_count);
+
+            for(std::size_t i = 0; i < candidate_count; ++i)
+            {
+                const auto & point = sorted_points[i];
+
+                const double predicted_z = a * point.x() + b * point.y() + c;
+                const double error = std::abs(point.z() - predicted_z);
+
+                if(error <= inlier_threshold)
+                {
+                    current_inliers.push_back(i);
+                }
+            }
+            if(current_inliers.size() > best_ground_inliers.size())
+            {
+                best_ground_inliers = std::move(current_inliers);
+            }
+        }
+
+        const std::size_t minimum_inliers = std::max<std::size_t>(6, static_cast<std::size_t>(std::ceil(candidate_count * 0.5)));
+        if(best_ground_inliers.size() < minimum_inliers)
+        {
+            return false;
+        }
+
         //检查地面候选点在XY平面上的空间分布
         Eigen::Vector2d xy_centroid = Eigen::Vector2d::Zero();
-        for(std::size_t i = 0; i < candidate_count; ++i)
+        for(std::size_t i = 0; i < best_ground_inliers.size(); ++i)
         {
-            xy_centroid.x() += sorted_points[i].x();
-            xy_centroid.y() += sorted_points[i].y();
+            const auto & point = sorted_points[best_ground_inliers[i]];
+            xy_centroid.x() += point.x();
+            xy_centroid.y() += point.y();
         }
-        xy_centroid /= static_cast<double>(candidate_count);
+        xy_centroid /= static_cast<double>(best_ground_inliers.size());
 
         Eigen::Matrix2d xy_covariance = Eigen::Matrix2d::Zero();
-        for(std::size_t i = 0; i < candidate_count; ++i)
+        for(std::size_t i = 0; i < best_ground_inliers.size(); ++i)
         {
-            const Eigen::Vector2d diff(sorted_points[i].x() - xy_centroid.x(), sorted_points[i].y() - xy_centroid.y());
+            const auto & point = sorted_points[best_ground_inliers[i]];
+            const Eigen::Vector2d diff(point.x() - xy_centroid.x(), point.y() - xy_centroid.y());
 
             xy_covariance += diff * diff.transpose();
         }
-        xy_covariance /= static_cast<double>(candidate_count);
+        xy_covariance /= static_cast<double>(best_ground_inliers.size());
 
         const double center_distance = std::hypot(xy_centroid.x() - grid_center_x, xy_centroid.y() - grid_center_y);
         if(center_distance > 0.20)
@@ -333,12 +412,12 @@ namespace terrain_analyzer
             return false;
         }
 
-        Eigen::MatrixXd A(candidate_count, 3);
-        Eigen::VectorXd B(candidate_count);
+        Eigen::MatrixXd A(best_ground_inliers.size(), 3);
+        Eigen::VectorXd B(best_ground_inliers.size());
 
-        for(std::size_t i = 0; i < candidate_count; ++i)
+        for(std::size_t i = 0; i < best_ground_inliers.size(); ++i)
         {
-            const auto & point = sorted_points[i];
+            const auto & point = sorted_points[best_ground_inliers[i]];
 
             A(i, 0) = point.x();
             A(i, 1) = point.y();
@@ -366,9 +445,9 @@ namespace terrain_analyzer
         double squared_error = 0.0;
         double max_error = 0.0;
 
-        for(std::size_t i = 0; i < candidate_count; ++i)
+        for(std::size_t i = 0; i < best_ground_inliers.size(); ++i)
         {
-            const auto & point = sorted_points[i];
+            const auto & point = sorted_points[best_ground_inliers[i]];
             const double predicted_z = a * point.x() + b * point.y() + c;
             const double error = std::abs(point.z() - predicted_z);
 
@@ -381,7 +460,7 @@ namespace terrain_analyzer
             return false;
         }
  
-        const double rmse = std::sqrt(squared_error / static_cast<double>(candidate_count));
+        const double rmse = std::sqrt(squared_error / static_cast<double>(best_ground_inliers.size()));
         if(!std::isfinite(rmse) || rmse > 0.06)
         {
             return false;
@@ -394,11 +473,11 @@ namespace terrain_analyzer
         }
         //计算候选地面点的平均高度
         double mean_candidate_z = 0.0;
-        for(std::size_t i = 0; i < candidate_count; ++i)
+        for(std::size_t i = 0; i < best_ground_inliers.size(); ++i)
         {
-            mean_candidate_z += sorted_points[i].z();
+            mean_candidate_z += sorted_points[best_ground_inliers[i]].z();
         }
-        mean_candidate_z /= static_cast<double>(candidate_count);
+        mean_candidate_z /= static_cast<double>(best_ground_inliers.size());
 
         //防止栅格中心地面高度偏离候选点过远
         if(std::abs(candidate_ground_height - mean_candidate_z) > 0.20)
