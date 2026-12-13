@@ -50,13 +50,8 @@ target_link_libraries(
   Eigen3::Eigen
 )
 
-add_executable(
-  test_terrain_analyzer
-  src/test_terrain_analyzer.cpp
-)
 
 target_link_libraries(
-  test_terrain_analyzer
   terrain_analyzer_core
   Eigen3::Eigen
 )
@@ -105,7 +100,6 @@ install(
 
 install(
   TARGETS
-    test_terrain_analyzer
     terrain_analyzer_node
   DESTINATION lib/${PROJECT_NAME}
 )
@@ -117,6 +111,15 @@ install(
 
 ament_export_dependencies(
   rosidl_default_runtime
+)
+
+install(
+  DIRECTORY config/
+  DESTINATION share/${PROJECT_NAME}/config
+)
+install(
+  DIRECTORY launch/
+  DESTINATION share/${PROJECT_NAME}/launch
 )
 
 ament_package()

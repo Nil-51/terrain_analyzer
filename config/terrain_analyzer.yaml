@@ -1,0 +1,18 @@
+terrain_analyzer_node:
+  ros__parameters:
+    pointcloud_topic: "/livox/lidar"
+    filtered_pointcloud_topic: "/terrain_filtered_points"
+    target_frame: "odom"
+    base_frame: "base_link"
+
+    min_points: 30
+    cell_size: 0.5
+    map_radius: 5.0
+    cell_timeout: 2.0
+
+    slope_ground_filter_height: 0.08
+
+    turn_trigger_distance: 0.8
+    tunnel_exit_pass_distance: 0.3
+    tunnel_confirm_required: 5
+    tunnel_exit_confirm_required: 5

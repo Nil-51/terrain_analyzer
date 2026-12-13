@@ -152,11 +152,14 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
         target_frame_ = this->declare_parameter<std::string>("target_frame","odom");
         //base_frame_ = this->declare_parameter<std::string>("base_frame","base_link_fake");
-        base_frame_ = this->declare_parameter<std::string>("base_frame","baselink");
+        base_frame_ = this->declare_parameter<std::string>("base_frame","base_link");
         
         min_points_ = this->declare_parameter<int>("min_points", 30);
         cell_size_ = this->declare_parameter<double>("cell_size", 0.5);
         turn_trigger_distance_ = this->declare_parameter<double>("turn_trigger_distance", 0.8);
+        tunnel_exit_pass_distance_ = this->declare_parameter<double>("tunnel_exit_pass_distance", 0.3);
+        tunnel_confirm_required_ = this->declare_parameter<int>("tunnel_confirm_required", 5);
+        tunnel_exit_confirm_required_ = this->declare_parameter<int>("tunnel_exit_confirm_required", 5);
         map_radius_ = this->declare_parameter<double>("map_radius", 5.0);
         cell_timeout_ = this->declare_parameter<double>("cell_timeout", 2.0);
         slope_ground_filter_height_ = this->declare_parameter<double>("slope_ground_filter_height", 0.08);
@@ -1507,7 +1510,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             double passed_distance = robot_to_exit.dot(exit_direction);
 
-            if (passed_distance > 0.3)
+            if (passed_distance > tunnel_exit_pass_distance_)
             {
                 tunnel_exit_confirm_count_++;
             }
@@ -1526,7 +1529,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
         //填充当前帧最近隧道的信息
         if (nearest_tunnel != nullptr)
         {
-            tunnel_msg.tunnel_in_front = nearest_tunnel->is_in_front;
+            tunnel_msg.tunnel_in_front = tunnel_confirmed_ && nearest_tunnel->is_in_front;
 
             tunnel_msg.entry_x = nearest_tunnel->entry_x;
             tunnel_msg.entry_y = nearest_tunnel->entry_y;
@@ -1540,6 +1543,9 @@ class TerrainAnalyzerNode : public rclcpp::Node
         tunnel_msg.tunnel_detected = tunnel_confirmed_;
         tunnel_msg.tunnel_exited = tunnel_exit_confirmed_;
         tunnel_msg.can_turn = tunnel_confirmed_ && !tunnel_exit_confirmed_ && nearest_tunnel != nullptr && nearest_tunnel->is_in_front && nearest_tunnel->entry_distance > 0.0 && nearest_tunnel->entry_distance <= turn_trigger_distance_;
+
+        tunnel_msg.header.stamp = this->now();
+        tunnel_msg.header.frame_id = "odom";
         tunnel_status_pub_->publish(tunnel_msg);
 
         std::unordered_set<GridIndex, GridIndexHash> confirmed_roof_cells;
@@ -1937,8 +1943,10 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
       rclcpp::Publisher<terrain_analyzer::msg::TunnelStatus>::SharedPtr tunnel_status_pub_;
        
-      //隧道折头触发距离（米）
+      //隧道折头触发距离（m）
       double turn_trigger_distance_ = 0.8;
+      //确认机器人越过隧道出口的距离（m）
+      double tunnel_exit_pass_distance_ = 0.3;
 
       //隧道出口位置（odom坐标系）
       double tunnel_exit_x_ = 0.0;
@@ -1951,12 +1959,12 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
       //隧道穿越连续确认
       int tunnel_exit_confirm_count_ = 0;     
-      const int tunnel_exit_confirm_required_ = 5;
+      int tunnel_exit_confirm_required_ = 5;
 
       bool tunnel_exit_confirmed_ = false;  //是否已经确认穿过隧道
 
       int tunnel_confirm_count_ = 0;    //隧道连续帧确认
-      const int tunnel_confirm_required_ = 5;  //连续确认所需帧数
+      int tunnel_confirm_required_ = 5;  //连续确认所需帧数
       bool tunnel_confirmed_ = false;   //隧道是否已经确认
 
       // 上一帧检测到的隧道入口位置
