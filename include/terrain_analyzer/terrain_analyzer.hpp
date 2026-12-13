@@ -32,6 +32,9 @@ namespace terrain_analyzer
 
         //地面高度估计
         double ground_height = 0.0;
+        double ground_a = 0.0;
+        double ground_b = 0.0;
+        double ground_c = 0.0;
         bool ground_valid = false;
 
         //PCA平面残差统计
@@ -50,7 +53,7 @@ class TerrainAnalyzer
     public:
       TerrainAnalyzer() = default;
 
-      TerrainResult analyze(const std::vector<Eigen::Vector3d> & points);
+      TerrainResult analyze(const std::vector<Eigen::Vector3d> & points, double grid_center_x, double grid_center_y);
 
     private:
       Eigen::Vector3d computeCentroid(const std::vector<Eigen::Vector3d> & points);
@@ -79,7 +82,12 @@ class TerrainAnalyzer
 
       bool computeGroundHeight(
         const std::vector<Eigen::Vector3d> & points,
-        double & ground_height
+        double grid_center_x,
+        double grid_center_y,
+        double & ground_height,
+        double & ground_a,
+        double & ground_b,
+        double & ground_c
       );
 
       void computeResidualStatistics(

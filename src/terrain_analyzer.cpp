@@ -92,7 +92,7 @@ namespace terrain_analyzer
         computeHeightStatistics(points,result.mean_height,result.height_std);
 
         //地面高度估计
-        result.ground_valid = computeGroundHeight(points, grid_center_x, grid_center_y, result.ground_height);
+        result.ground_valid = computeGroundHeight(points, grid_center_x, grid_center_y, result.ground_height, result.ground_a, result.ground_b, result.ground_c);
 
         //PCA平面残差统计
         computeResidualStatistics(points,centroid,result.normal,result.residual_mean,result.residual_std,result.outlier_ratio);
@@ -256,9 +256,18 @@ namespace terrain_analyzer
         const std::vector<Eigen::Vector3d> & points,
         double grid_center_x,
         double grid_center_y,
-        double & ground_height
+        double & ground_height,
+        double & ground_a,
+        double & ground_b,
+        double & ground_c 
     )
     {
+        //初始化输出参数，确保失败时不会残留旧数据
+        ground_height = 0.0;
+        ground_a = 0.0;
+        ground_b = 0.0;
+        ground_c = 0.0;
+
         if(points.size() <6)
         {
             return false;
@@ -378,8 +387,8 @@ namespace terrain_analyzer
             return false;
         }
 
-        ground_height = a * grid_center_x + b * grid_center_y + c;
-        if(!std::isfinite(ground_height))
+        const double candidate_ground_height = a * grid_center_x + b * grid_center_y + c;
+        if(!std::isfinite(candidate_ground_height))
         {
             return false;
         }
@@ -392,10 +401,16 @@ namespace terrain_analyzer
         mean_candidate_z /= static_cast<double>(candidate_count);
 
         //防止栅格中心地面高度偏离候选点过远
-        if(std::abs(ground_height - mean_candidate_z) > 0.20)
+        if(std::abs(candidate_ground_height - mean_candidate_z) > 0.20)
         {
             return false;
         }
+
+        //所有验证通过后，才保存有效地面平面参数
+        ground_a = a;
+        ground_b = b;
+        ground_c = c;
+        ground_height = candidate_ground_height;
 
         return true;
     }

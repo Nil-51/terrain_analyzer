@@ -46,6 +46,9 @@ struct TerrainCell
     double z = 0.0;
 
     double ground_height = 0.0;
+    double ground_a = 0.0;
+    double ground_b = 0.0;
+    double ground_c = 0.0;
     bool ground_valid = false;
 
     double lambda1 = 0.0;
@@ -519,17 +522,29 @@ class TerrainAnalyzerNode : public rclcpp::Node
         {
             if(old_cell.ground_valid)
             {
+                //新旧地面平面参数进行融合
                 fused.ground_height = (1.0 - alpha) * old_cell.ground_height + alpha * new_cell.ground_height;
+                fused.ground_a = (1.0 - alpha) * old_cell.ground_a + alpha * new_cell.ground_a;
+                fused.ground_b = (1.0 - alpha) * old_cell.ground_b + alpha * new_cell.ground_b;
+                fused.ground_c = (1.0 - alpha) * old_cell.ground_c + alpha * new_cell.ground_c;
             }
             else
             {
+                //旧栅格没有有效地面，直接采用当前帧结果
                 fused.ground_height = new_cell.ground_height;
+                fused.ground_a = new_cell.ground_a;
+                fused.ground_b = new_cell.ground_b;
+                fused.ground_c = new_cell.ground_c;
             }
             fused.ground_valid = true;
         }
         else
-        {
+        { 
+            //当前帧地面无效，保留旧栅格数据
             fused.ground_height = old_cell.ground_height;
+            fused.ground_a = old_cell.ground_a;
+            fused.ground_b = old_cell.ground_b;
+            fused.ground_c = old_cell.ground_c;
             fused.ground_valid = old_cell.ground_valid;
         }
 
@@ -750,6 +765,9 @@ class TerrainAnalyzerNode : public rclcpp::Node
             cell.z = center_z;
 
             cell.ground_height = grid_result.ground_height;
+            cell.ground_a = grid_result.ground_a;
+            cell.ground_b = grid_result.ground_b;
+            cell.ground_c = grid_result.ground_c;
             cell.ground_valid = grid_result.ground_valid;
 
             cell.lambda1 = grid_result.lambda1;
@@ -823,15 +841,36 @@ class TerrainAnalyzerNode : public rclcpp::Node
             RCLCPP_INFO_THROTTLE(this->get_logger(),*this->get_clock(),1000,"grid=(%d,%d) | " "center=(%.2f,%.2f,%.2f) | " "type=%s | " "points=%zu | " "slope=%.2f deg | " "normal=(%.3f,%.3f,%.3f) | " "planarity=%.3f | " "scattering=%.3f | " "lambda=[%.5f, %.5f, %.5f] | " "height_std=%.5f | " "confidence=%.3f | " "traversability=%.3f",index.x,index.y,cell.x,cell.y,cell.z,terrainTypeToString(cell.terrain_type),grid_points.size(),cell.slope * 180.0 / M_PI,cell.normal.x(),cell.normal.y(),cell.normal.z(),cell.planarity,cell.scattering,cell.lambda1,cell.lambda2,cell.lambda3,cell.height_std,cell.confidence,cell.traversability);
         }
 
-        std::unordered_map<GridIndex, std::pair<double, bool>, GridIndexHash> current_ground_map;
+        struct GroundPlane
+        {
+            double a = 0.0;
+            double b = 0.0;
+            double c = 0.0;
+            bool valid = false;
+
+        };
+        std::unordered_map<GridIndex, GroundPlane, GridIndexHash> current_ground_map;
+
 
         for(const auto & cell : terrain_cells)
         {
+            if(!cell.ground_valid)
+            {
+                continue;
+            }
+
             int grid_x = static_cast<int>(std::floor(cell.x / cell_size_));
             int grid_y = static_cast<int>(std::floor(cell.y / cell_size_));
 
             GridIndex index{grid_x, grid_y};
-            current_ground_map[index] = {cell.ground_height, cell.ground_valid};
+
+            GroundPlane plane;
+            plane.a = cell.ground_a;
+            plane.b = cell.ground_b;
+            plane.c = cell.ground_c;
+            plane.valid = true;
+           
+            current_ground_map[index] = plane;
         }
 
         std::vector<double> point_ground_heights(points.size(), 0.0);
@@ -840,12 +879,20 @@ class TerrainAnalyzerNode : public rclcpp::Node
         for(std::size_t i = 0; i < points.size(); ++i)
         {
             const auto it = current_ground_map.find(point_grid_indices[i]);
-            if(it == current_ground_map.end() || !it->second.second)
+            if(it == current_ground_map.end() || !it->second.valid)
             {
                 continue;
             }
+            
+            const auto & plane = it->second;
 
-            point_ground_heights[i] = it->second.first;
+            point_ground_heights[i] = plane.a * points[i].x() + plane.b * points[i].y() + plane.c;
+
+            if(!std::isfinite(point_ground_heights[i]))
+            {
+                continue;
+            }
+            point_ground_heights[i] = ground_height;
             point_ground_valid[i] = 1;
         }
 
