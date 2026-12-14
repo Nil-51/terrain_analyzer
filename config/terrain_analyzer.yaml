@@ -15,4 +15,5 @@ terrain_analyzer_node:
     turn_trigger_distance: 0.8
     tunnel_exit_pass_distance: 0.3
     tunnel_confirm_required: 5
+    tunnel_lost_required: 10
     tunnel_exit_confirm_required: 5
