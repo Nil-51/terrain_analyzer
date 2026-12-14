@@ -812,8 +812,11 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             const double max_traversable_slope = 30.0 * M_PI / 180.0;
 
-            const double slope_score = std::max(0.0, 1.0 - cell.slope / (30.0 * M_PI / 180.0));
-            const double roughness_score = std::max(0.0, 1.0 - std::min(cell.residual_std / 0.05, 1.0));
+            const double slope_score = std::clamp(1.0 - cell.slope / max_traversable_slope, 0.0, 1.0);
+            const double roughness_score = std::clamp(1.0 - cell.residual_std / 0.05, 0.0, 1.0);
+            const double scattering_score = std::clamp(1.0 - cell.scattering / 0.2, 0.0, 1.0);
+            const double outlier_score = std::clamp(1.0 - cell.outlier_ratio / 0.5, 0.0, 1.0);
+            const double confidence_score = std::clamp(cell.confidence, 0.0, 1.0);
 
             if (cell.slope > max_traversable_slope)
             {
@@ -821,8 +824,24 @@ class TerrainAnalyzerNode : public rclcpp::Node
             }
             else
             {
-                cell.traversability = 0.6 * slope_score + 0.4 * roughness_score;
+                cell.traversability = 0.35 * slope_score + 0.25 * roughness_score + 0.15 * scattering_score + 0.10 * outlier_score + 0.15 * confidence_score;
             }
+
+            switch (cell.terrain_type)
+            {
+                case 3:
+                    cell.traversability = std::min(cell.traversability, 0.45);
+                    break;
+                case 4:
+                    cell.traversability = std::min(cell.traversability, 0.30);
+                    break;
+                case 5:
+                    cell.traversability = std::min(cell.traversability, 0.50);
+                    break;
+                default:
+                    break;
+            }
+            cell.traversability = std::clamp(cell.traversability, 0.0, 1.0);
 
             cell.valid = true;
 
