@@ -1484,6 +1484,13 @@ class TerrainAnalyzerNode : public rclcpp::Node
                 {
                     tunnel_confirm_count_ = 1;
                     tunnel_confirmed_ = false;
+
+                    tunnel_exit_valid_ = false;
+                    tunnel_exit_confirmed_ = false;
+                    tunnel_exit_confirm_count_ = 0;
+
+                    confirmed_roof_cells_.clear();
+                    RCLCPP_WARN(this->get_logger(), "Tunnel entry position changed, reset tunnel tracking.");
                 }
             }
             else
@@ -1520,7 +1527,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
 
         //保存已经确认的隧道出口位置
-        if (tunnel_confirmed_ && nearest_tunnel != nullptr && !tunnel_exit_valid_)
+        if (tunnel_confirmed_ && nearest_tunnel != nullptr && nearest_tunnel->is_in_front && !tunnel_exit_valid_)
         {
             tunnel_exit_x_ = nearest_tunnel->exit_x;
             tunnel_exit_y_ = nearest_tunnel->exit_y;
@@ -1586,7 +1593,7 @@ class TerrainAnalyzerNode : public rclcpp::Node
 
             for(const auto & index : nearest_tunnel->grid_indices)
             {
-                confirmed_roof_cells.insert(index);
+                confirmed_roof_cells_.insert(index);
             }
         }
         if (tunnel_exit_confirmed_)
