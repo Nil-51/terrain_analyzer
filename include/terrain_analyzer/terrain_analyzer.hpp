@@ -51,6 +51,8 @@ namespace terrain_analyzer
 class TerrainAnalyzer
 {
     public:
+      // Fit slightly beyond the 46 degree RM27 ramp. Filtering uses the node parameter.
+      static constexpr double fit_limit_deg = 50.0;
       TerrainAnalyzer() = default;
 
       TerrainResult analyze(const std::vector<Eigen::Vector3d> & points, double grid_center_x, double grid_center_y);

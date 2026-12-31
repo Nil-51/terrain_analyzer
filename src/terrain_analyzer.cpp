@@ -307,6 +307,7 @@ namespace terrain_analyzer
         //RANSAC：从最低40%的候选点中筛选地面内点
         std::vector<std::size_t> best_ground_inliers;
 
+        Eigen::Vector3d best_plane = Eigen::Vector3d::Zero();
         std::mt19937 random_generator(42);
         std::uniform_int_distribution<std::size_t> random_index(0, candidate_count - 1);
 
@@ -348,7 +349,7 @@ namespace terrain_analyzer
             const double c = sample_coefficients(2);
 
             const double sample_slope = std::atan(std::sqrt(a * a + b * b));
-            if(!std::isfinite(sample_slope) || sample_slope > 35.0 * M_PI / 180.0)
+            if(!std::isfinite(sample_slope) || sample_slope > fit_limit_deg * M_PI / 180.0)
             {
                 continue;
             }             
@@ -371,6 +372,7 @@ namespace terrain_analyzer
             if(current_inliers.size() > best_ground_inliers.size())
             {
                 best_ground_inliers = std::move(current_inliers);
+                best_plane = sample_coefficients;
             }
         }
 
@@ -378,6 +380,19 @@ namespace terrain_analyzer
         if(best_ground_inliers.size() < minimum_inliers)
         {
             return false;
+        }
+
+        // On a ramp the lowest 40% cover only its bottom edge. Extend the
+        // consensus along the plane before checking XY spread and refitting.
+        if (best_plane.head<2>().norm() > std::tan(10.0 * M_PI / 180.0))
+        {
+            for (std::size_t i = candidate_count; i < sorted_points.size(); ++i)
+            {
+                const auto & p = sorted_points[i];
+                const double z = best_plane.head<2>().dot(p.head<2>()) + best_plane.z();
+                if (std::abs(p.z() - z) <= inlier_threshold)
+                    best_ground_inliers.push_back(i);
+            }
         }
 
         //检查地面候选点在XY平面上的空间分布
@@ -437,7 +452,7 @@ namespace terrain_analyzer
         const double c = coefficients(2);
 
         const double slope = std::atan(std::sqrt(a * a + b * b));
-        if(!std::isfinite(slope) || slope > 35.0 * M_PI / 180.0)
+        if(!std::isfinite(slope) || slope > fit_limit_deg * M_PI / 180.0)
         {
             return false;
         }

@@ -10,9 +10,18 @@ terrain_analyzer_node:
     map_radius: 5.0
     cell_timeout: 2.0
 
-    slope_ground_filter_height: 0.08
+    slope_ground_filter_height: 0.035
+    max_ground_slope_deg: 48.0  # 覆盖图 4-28 的 46° 坡，留 2° 拟合余量
 
-    turn_trigger_distance: 0.8
+    # RMUL 图 3-8、RMUC 图 4-38，尺寸单位 m
+    plate_depth: 0.35
+    opening_width: 0.80
+    opening_height: 0.25
+    robot_length: 0.58
+    robot_width: 0.58
+    folded_height: 0.24
+
+    turn_trigger_distance: 0.4
     tunnel_exit_pass_distance: 0.3
     tunnel_confirm_required: 5
     tunnel_lost_required: 10

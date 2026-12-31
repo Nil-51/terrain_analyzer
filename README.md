@@ -140,10 +140,10 @@ terrain_analyzer/
 对每个栅格单独拟合平面 `z = a·x + b·y + c`：
 
 1. 按 z 排序，取最低 40% 的点作为地面候选（至少 6 个）；
-2. RANSAC 迭代 100 次，每次随机取 3 点解平面，坡度 > 35° 的假设丢弃；
+2. RANSAC 迭代 100 次，每次随机取 3 点解平面，坡度 > 50° 的假设丢弃；
 3. 内点判据 `|z - (ax+by+c)| ≤ 0.03 m`，内点数需 ≥ 候选点的 50%；
 4. 空间校验：内点 XY 质心距栅格中心 ≤ 0.20 m，XY 分布不能退化（最小特征值 ≥ 0.0025）；
-5. 用全部内点最小二乘重拟合，要求坡度 ≤ 35°、最大残差 ≤ 0.10 m、RMSE ≤ 0.06 m；
+5. 用全部内点最小二乘重拟合，要求坡度 ≤ 50°、最大残差 ≤ 0.10 m、RMSE ≤ 0.06 m；
 6. 栅格中心处的地面高度 `ground_height = a·x_c + b·y_c + c` 与内点平均 z 相差 ≤ 0.20 m。
 
 全部通过才标记 `ground_valid = true`，平面参数 `a, b, c` 一并保留。
@@ -155,7 +155,7 @@ terrain_analyzer/
 | 顺序 | 类型码 | 名称 | 条件 |
 | --- | --- | --- | --- |
 | 1 | 1 | `FLAT` 平地 | `slope < 10°` 且 `planarity > 0.8` |
-| 2 | 2 | `SLOPE` 斜坡 | `10° ≤ slope < 30°` 且 `planarity > 0.7` |
+| 2 | 2 | `SLOPE` 斜坡 | `10° ≤ slope ≤ max_ground_slope_deg`，且满足平面度或低残差拟合条件，见 `classifyTerrain` |
 | 3 | 3 | `ROUGH` 起伏 | `scattering > 0.1` |
 | 4 | 5 | `EDGE` 边缘 | `linearity > 0.6` |
 | 5 | 4 | `IRREGULAR` 杂乱 | `planarity < 0.5` |
@@ -174,9 +174,9 @@ confidence = 0.5·min(point_count/200, 1)
 **可通过性**（0~1）：
 
 ```
-slope_score     = max(0, 1 - slope / 30°)
+slope_score     = max(0, 1 - slope / max_ground_slope_deg)
 roughness_score = max(0, 1 - min(residual_std / 0.05, 1))
-traversability  = slope > 30° ? 0 : 0.6·slope_score + 0.4·roughness_score
+traversability  = slope > max_ground_slope_deg ? 0 : 0.35·slope_score + 0.25·roughness_score + 0.15·scattering_score + 0.10·outlier_score + 0.15·confidence_score
 ```
 
 残差标准差达到 5 cm 时粗糙度得分归零。
@@ -215,39 +215,20 @@ fused = (1 - α)·old + α·new
 
 ### 3.8 隧道 / 挡板识别
 
-假设隧道结构由一块 **低矮顶板** 和 **左右两侧壁** 组成。每帧点云在拟合出的地面平面基础上计算相对高度：
+依据 2027 V1.0.0 高校联盟赛图 3-8、3-9 和超级对抗赛图 4-35、4-38。使用两份手册共用的通道几何，无需切换场地。只识别穿行方向，不支持从顶板上方跨越。场地交互模块卡和增益点不作为几何传感器。
 
-1. 相对高度在 **0.15 ~ 0.50 m** 的点作为顶板候选；
-2. 投影到 **0.1 m** 栅格，做 8 邻域连通域，至少 20 个格子才算候选顶板；
-3. 对顶板点做 PCA：平面法向量与平面 RMSE；对顶板栅格中心做 XY PCA，得到顶板方向、长度、宽度、面积、包围盒；
-4. 几何筛选：
-   - 主长度 0.5 ~ 1.2 m，主宽度 0.5 ~ 1.0 m，面积 0.20 ~ 1.10 m²；
-   - 长宽比 ≥ 1.2，平面 RMSE ≤ 0.025 m，法向量 `n_z ≥ 0.5`；
-5. 侧壁筛选（候选地形栅格）：
-   - 相对高度 0.03 ~ 0.45 m，`planarity ≥ 0.5`，`|n_z| ≤ 0.5`；
-   - 法向量水平分量与顶板宽度方向夹角余弦 ≥ 0.7；
-   - 位于顶板长度范围内，距顶板边缘 0 ~ 0.75 m，总宽度 ≤ 1.6 m；
-   - 左右两侧各至少 2 个候选栅格，左右距离差 ≤ 0.35 m；
-6. 顶板方向统一到机器人前进方向一侧（来自 `base_frame` 的 yaw），入口取 `中心 - 方向 × 主长度/2`；
-7. 当入口在机器人前方且方向夹角 ≤ 30° 时视为候选，取入口距离最近的一个。
-
-**状态机**：
-
-- 连续 5 帧（`tunnel_confirm_required`）入口位置漂移 ≤ 0.3 m，才置 `tunnel_detected = true`；
-- 确认后记录出口：`入口 + 方向 × principal_length`；
-- 机器人沿隧道方向越过出口超过 0.3 m（`tunnel_exit_pass_distance`）并连续 5 帧（`tunnel_exit_confirm_required`），置 `tunnel_exited = true`；
-- 已穿越后又在前方 `turn_trigger_distance` 之外发现新隧道时，重置状态。
-
-`can_turn` 在“已确认、未穿越、隧道在前方、入口距离在 `(0, turn_trigger_distance]`”时为 true，可用于触发折头决策。
+- 净宽 800 mm，标称净高 250 mm，沿通道方向的金属板深度 350 mm。图纸板面高度约 260–270 mm。用独立的 50 mm 网格分组，在原始点上估计有向包围盒，取短轴为通行方向。结合板下地面和左右壁不同高度的点验证。缺侧壁、缺地面、视野受阻或点云过稀会漏检。
+- 默认使用实际车体中心 `base_link` 和 580 × 580 mm 水平轮廓。按车体姿态投影计算车头、车尾和侧向余量。通过位移判断行进方向，初始静止采用车头方向。对中时两侧各余 110 mm，旋转 45° 时投影约 820 mm，会超出通道宽度。
+- 连续 5 帧确认同一目标。车头到入口 ≤ 0.40 m 时锁存 `can_turn`，直行时约等于中心距入口 0.69 m。只延长已记录的出口，车尾超过出口 0.30 m 并连续确认 5 帧才置 `tunnel_exited`。出洞标志维持至新目标，接收方应检测状态变化。中途倒退出入口、定位中断时不自动抬头。
+- `can_turn` 只是折头请求。折后最高 240 mm，名义余量仅 10 mm。点云误差、底盘俯仰和地面起伏均可能超出余量。此节点无法验证真实净空、下位机到位反馈或制动距离，也不负责限速停车。实车通行前须独立确认折头到位、实际最高点和姿态余量。车速 2 m/s 时 0.40 m 仅对应 0.20 s，未扣除采样和执行延时。
 
 ### 3.9 滤波点云
 
-每帧输出一帧过滤后的点云（`target_frame`）：
+仅对已确认、车体对齐且名义高度符合的通道，在 `/terrain_filtered_points` 中剔除板面高度附近的点。折头期间短时丢失使用已确认位置，连续丢失 10 帧停止剔除，折头请求仍保持。其他高度的障碍点仍按地面规则处理。此输出没有直接修改 SLAM 或 Nav2。`/terrain_costmap` 是独立地形评分，包含原始点的统计信息。
 
-- 去掉已通过几何筛选的隧道顶板点（相对高度 0.15 ~ 0.50 m 且落在顶板连通域内）；
-- 去掉坡面栅格中距局部地面 ≤ `slope_ground_filter_height`（默认 0.08 m）的地面点。
+参照超级对抗赛图 4-25 至 4-28、4-35，默认过滤上限为 48°，覆盖 11°、12°、14°、15°、20°、23° 和图 4-28 的 46° 坡面。拟合上限为 50°。坡面初始拟合超过 10° 时，补入栅格中与初始平面相符的其余点，减少陡坡低端采样偏差。过滤上限不代表车体实测爬坡能力，不能用作通行许可。坡面残差带默认 ±35 mm，图 4-37 的 70 mm 起伏不按平地统一删除。坡脚混合栅格、曲面、稀疏点可能保留。
 
-可用于后续导航 / 感知模块避开顶板与坡面地面点。
+本机编译并加载工作空间后运行 `bash src/terrain_analyzer/test/run_field_probe.sh`。使用本机 ROS 域 97 和模拟点云，覆盖标称尺寸、遮挡、侧壁、坡面、反向通行和角度变化，不启动导航或串口。
 
 ---
 
@@ -294,10 +275,14 @@ ros2 run terrain_analyzer terrain_analyzer_node
 | `cell_size` | double | `0.5` | 栅格边长（m），也是代价地图分辨率 |
 | `map_radius` | double | `5.0` | 局部地图保留半径（m） |
 | `cell_timeout` | double | `2.0` | 栅格观测超时（s） |
-| `slope_ground_filter_height` | double | `0.08` | 坡面地面点过滤高度带（m） |
-| `turn_trigger_distance` | double | `0.8` | 触发折头的入口距离（m） |
-| `tunnel_exit_pass_distance` | double | `0.3` | 判定越过出口的距离（m） |
+| `plate_depth` / `opening_width` / `opening_height` | double | 0.35 / 0.80 / 0.25 | 顶板深度、通道净宽、净高（m） |
+| `robot_length` / `robot_width` / `folded_height` | double | 0.58 / 0.58 / 0.24 | 车长、车宽、折后高度（m） |
+| `max_ground_slope_deg` | double | 48.0 | 最大过滤坡度（°） |
+| `slope_ground_filter_height` | double | `0.035` | 所有地面有效栅格的地面点过滤高度带（m） |
+| `turn_trigger_distance` | double | `0.4` | 触发折头的入口距离（m） |
+| `tunnel_exit_pass_distance` | double | `0.3` | 车尾越过出口的距离（m） |
 | `tunnel_confirm_required` | int | `5` | 隧道确认所需连续帧数 |
+| `tunnel_lost_required` | int | `10` | 丢失多少帧后停止过滤，折头请求独立保持 |
 | `tunnel_exit_confirm_required` | int | `5` | 穿越出口确认所需连续帧数 |
 
 `min_points`、`cell_size`、`map_radius`、`cell_timeout` 启动时会校验，非法值直接抛异常退出。
@@ -313,7 +298,7 @@ ros2 run terrain_analyzer terrain_analyzer_node
 | 话题 | 类型 | QoS | 说明 |
 | --- | --- | --- | --- |
 | `/terrain_analysis` | `terrain_analyzer/msg/TerrainAnalysis` | Reliable，深度 10 | 当前局部地图全部有效栅格的分析结果；点云帧的时间戳沿用输入，定时器发布时用当前时间 |
-| `filtered_pointcloud_topic` | `sensor_msgs/msg/PointCloud2` | SensorDataQoS | 过滤后的点云，`frame_id = target_frame` |
+| `filtered_pointcloud_topic` | `sensor_msgs/msg/PointCloud2` | Reliable，深度 10 | 过滤后的障碍点云，`frame_id = target_frame` |
 | `/terrain_markers` | `visualization_msgs/msg/MarkerArray` | Reliable，深度 10 | 每格一个 CUBE（按可通过性红→绿渐变）＋坡面区域蓝色 CUBE_LIST |
 | `/terrain_costmap` | `nav_msgs/msg/OccupancyGrid` | Reliable，深度 10 | 局部地形代价地图 |
 | `/slope_regions` | `terrain_analyzer/msg/SlopeRegions` | Reliable，深度 10 | 坡面区域列表，每帧点云发布一次 |
@@ -334,7 +319,7 @@ ros2 run terrain_analyzer terrain_analyzer_node
 | `origin.position.y` | 同上（y 方向） |
 | 未覆盖栅格 | `-1`（未知） |
 | 有效栅格 | `round((1 - clamp(traversability,0,1))·100)` |
-| 坡度 > 30° | 强制 `100` |
+| 坡度 > `max_ground_slope_deg` | 强制 `100` |
 
 `0` 完全可通行，`100` 不可通行，`-1` 未知，原点对齐栅格边界，可直接作为导航代价地图层的数据源。
 
@@ -432,14 +417,14 @@ ros2 topic echo /terrain_costmap --field info
 | `can_turn` | `bool` | 是否到达折头触发距离 |
 | `tunnel_exited` | `bool` | 是否已确认穿过隧道 |
 | `entry_x` / `entry_y` | `float64` | 隧道入口位置（m） |
-| `entry_distance` | `float64` | 沿机器人前进方向到入口的距离（m） |
-| `tunnel_length` / `tunnel_width` | `float64` | 顶板主方向长度 / 宽度（m） |
+| `entry_distance` | `float64` | 车体前缘到入口的有符号投影距离（m），入洞后为负 |
+| `tunnel_length` / `tunnel_width` | `float64` | 沿通道的跟踪深度 / 通道净宽（m） |
 
 ---
 
 ## 7. 使用提示
 
-- 隧道识别依赖 **低矮顶板 + 左右侧壁** 的几何结构，顶板相对地面高度需在 0.15 ~ 0.50 m；不满足该假设的场景不会触发。
+- 隧道识别依赖 **低矮顶板 + 左右侧壁** 的几何结构，顶板相对地面高度需在 约 0.25 ~ 0.27 m；不满足该假设的场景不会触发。
 - `cell_size` 越大，单格点数越多、PCA 越稳，但地形分辨率越低；点数不足时可适当增大 `cell_size` 或提高雷达频率。
 - `map_radius` 与 `cell_timeout` 共同决定地图规模；代价地图尺寸为 `ceil(2·map_radius/cell_size)` 的平方，半径过大时注意内存与发布开销。
 - `target_frame` 必须与定位 / 里程计输出一致，否则多帧地图无法正确累积。
